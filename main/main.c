@@ -1690,6 +1690,13 @@ static void play_alert_animation(cs_alert_t *alert, uint8_t *work_fb)
         return;
     }
 
+    const bool continuous_loop =
+        (strcmp(alert->event_type, "birthday") == 0) ||
+        (strcmp(alert->event_type, "holiday") == 0) ||
+        (strcmp(alert->event_type, "alarm") == 0) ||
+        (strcmp(alert->event_type, "victory") == 0) ||
+        (strcmp(alert->event_type, "cbb_victory") == 0) ||
+        (strcmp(alert->event_type, "turnover") == 0);
     const uint16_t hold_count = (alert->frame_count < ALERT_HOLD_FRAMES_MAX)
                                     ? alert->frame_count
                                     : ALERT_HOLD_FRAMES_MAX;
@@ -1752,7 +1759,18 @@ static void play_alert_animation(cs_alert_t *alert, uint8_t *work_fb)
 
             bool have_frame = false;
 
-            if (step < alert->frame_count && stream != NULL) {
+            if (continuous_loop) {
+                if (!stream && alert->strip_data) {
+                    stream = api_client_strip_stream_begin(alert);
+                }
+                if (stream != NULL && api_client_strip_stream_next(stream, scratch565)) {
+                    have_frame = true;
+                }
+                if (!have_frame || (alert->frame_count > 0U && ((step + 1U) % alert->frame_count) == 0U)) {
+                    api_client_strip_stream_end(stream);
+                    stream = NULL;
+                }
+            } else if (step < alert->frame_count && stream != NULL) {
                 if (api_client_strip_stream_next(stream, scratch565)) {
                     have_frame = true;
                     if (step >= hold_start) {
