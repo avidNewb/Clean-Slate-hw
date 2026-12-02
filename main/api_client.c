@@ -1804,25 +1804,9 @@ static void parse_overlays(json_span_t overlays_arr, cs_frame_response_t *out)
     }
 }
 
-static void parse_alert(json_span_t alert_obj, cs_alert_t *out)
+static bool parse_sprite_strip_fields(json_span_t strip, cs_alert_t *out)
 {
-    memset(out, 0, sizeof(*out));
-    out->marquee_y = 26;
-    out->marquee_r = 255;
-    out->marquee_g = 255;
-    out->marquee_b = 255;
-    out->frame_duration_ms = 125;
-
     json_span_t fv;
-    if (json_obj_get(alert_obj, "event_type", &fv)) {
-        json_as_str(fv, out->event_type, sizeof(out->event_type));
-    }
-
-    json_span_t strip;
-    if (!json_obj_get(alert_obj, "sprite_strip", &strip) || json_is_null(strip)) {
-        return;
-    }
-
     int64_t iv = 0;
     if (json_obj_get(strip, "frame_count", &fv) && json_as_int(fv, &iv) && iv > 0) {
         out->frame_count = (uint16_t)(iv > CS_MAX_ALERT_FRAMES ? CS_MAX_ALERT_FRAMES : iv);
@@ -1852,26 +1836,26 @@ static void parse_alert(json_span_t alert_obj, cs_alert_t *out)
     size_t b64_len = 0;
     if (!json_obj_get(strip, "data_b64", &fv) || !json_str_inner(fv, &b64_ptr, &b64_len) ||
         b64_len == 0) {
-        return;
+        return false;
     }
 
     size_t max_raw = (b64_len * 3U) / 4U + 4U;
     uint8_t *decoded = psram_prefer_malloc(max_raw);
     if (!decoded) {
-        ESP_LOGW(TAG, "Failed allocating %u bytes for alert strip (free_heap=%lu, largest_block=%lu)",
+        ESP_LOGW(TAG, "Failed allocating %u bytes for sprite strip (free_heap=%lu, largest_block=%lu)",
                  (unsigned)max_raw,
                  (unsigned long)esp_get_free_heap_size(),
                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-        return;
+        return false;
     }
 
     size_t decoded_len = 0;
     int rc = mbedtls_base64_decode(decoded, max_raw, &decoded_len,
                                    (const unsigned char *)b64_ptr, b64_len);
     if (rc != 0 || decoded_len == 0) {
-        ESP_LOGW(TAG, "Alert base64 decode failed (rc=%d)", rc);
+        ESP_LOGW(TAG, "Sprite strip base64 decode failed (rc=%d)", rc);
         free(decoded);
-        return;
+        return false;
     }
 
     out->strip_data = decoded;
@@ -1884,6 +1868,43 @@ static void parse_alert(json_span_t alert_obj, cs_alert_t *out)
         out->strip_is_zlib = (decoded_len >= 2 &&
                               decoded[0] == 0x78 &&
                               ((((uint16_t)decoded[0] << 8) | decoded[1]) % 31U) == 0);
+    }
+    return (out->frame_count > 0 && out->strip_data != NULL);
+}
+
+static void parse_bg_strip(json_span_t strip_obj, cs_alert_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->frame_duration_ms = 95;
+    if (parse_sprite_strip_fields(strip_obj, out)) {
+        out->valid = true;
+    } else {
+        free(out->strip_data);
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+static void parse_alert(json_span_t alert_obj, cs_alert_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->marquee_y = 26;
+    out->marquee_r = 255;
+    out->marquee_g = 255;
+    out->marquee_b = 255;
+    out->frame_duration_ms = 125;
+
+    json_span_t fv;
+    int64_t iv = 0;
+    if (json_obj_get(alert_obj, "event_type", &fv)) {
+        json_as_str(fv, out->event_type, sizeof(out->event_type));
+    }
+
+    json_span_t strip;
+    if (!json_obj_get(alert_obj, "sprite_strip", &strip) || json_is_null(strip)) {
+        return;
+    }
+    if (!parse_sprite_strip_fields(strip, out)) {
+        return;
     }
 
     json_span_t mq;
@@ -2127,6 +2148,10 @@ esp_err_t api_client_fetch_frame_ex(const char *app_id_override,
 
     if (json_obj_get(root, "alert", &val) && !json_is_null(val)) {
         parse_alert(val, &out_frame->alert);
+    }
+
+    if (json_obj_get(root, "bg_strip", &val) && !json_is_null(val)) {
+        parse_bg_strip(val, &out_frame->bg_strip);
     }
 
     free(body);

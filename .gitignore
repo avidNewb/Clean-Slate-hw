@@ -7,3 +7,4 @@ dependencies.lock
 *.elf
 *.map
 .vscode/
+.env.ota

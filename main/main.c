@@ -97,6 +97,8 @@ typedef struct {
     cs_overlay_t overlays[CS_MAX_OVERLAYS];
     size_t overlay_count;
     cs_alert_t pending_alert;
+    cs_alert_t bg_strip;
+    uint32_t bg_strip_gen;
 } app_shared_state_t;
 
 static app_shared_state_t s_shared;
@@ -422,6 +424,8 @@ static bool cache_apply_app_locked(const char *target_app_id)
                 }
                 s_shared.last_quiet_mode = e->quiet_mode;
                 s_shared.has_frame = true;
+                api_client_free_alert(&s_shared.bg_strip);
+                s_shared.bg_strip_gen++;
                 snprintf(s_shared.active_app_id, sizeof(s_shared.active_app_id), "%s", e->app_id);
                 s_shared.switching_pending = false;
                 s_shared.switching_label[0] = '\0';
@@ -1647,7 +1651,7 @@ static void play_alert_animation(cs_alert_t *alert, uint8_t *work_fb)
     bool seen_df_finish = false;
 
 #if CONFIG_CS_ENABLE_DFPLAYER
-    if (alert->has_audio && (is_alarm || !is_quiet_now())) {
+    if (alert->has_audio && alert->audio_volume > 0U && (is_alarm || !is_quiet_now())) {
         cs_local_settings_t local;
         settings_store_get(&local);
         saved_local_vol = local.df_volume;
@@ -2356,6 +2360,15 @@ static void render_task(void *arg)
     int64_t anim_next_step_us = 0;
     int64_t last_alarm_chk_us = 0;
 
+    cs_alert_t active_bg = {0};
+    uint32_t active_bg_gen = 0;
+    cs_strip_stream_t *bg_stream = NULL;
+    uint8_t *bg_cur_rgb888 = psram_prefer_malloc(CS_FRAME_RGB888_BYTES);
+    uint8_t *bg_scratch565 = psram_prefer_malloc(CS_FRAME_RGB565_BYTES);
+    bool bg_cur_valid = false;
+    uint32_t bg_step = 0;
+    int64_t bg_next_step_us = 0;
+
     while (true) {
         cs_alert_t alert = {0};
         bool has_frame = false;
@@ -2399,6 +2412,25 @@ static void render_task(void *arg)
             } else {
                 s_shared.toast_text[0] = '\0';
             }
+            if (s_shared.bg_strip_gen != active_bg_gen) {
+                api_client_strip_stream_end(bg_stream);
+                bg_stream = NULL;
+                api_client_free_alert(&active_bg);
+                bg_cur_valid = false;
+                bg_step = 0;
+                bg_next_step_us = 0;
+                active_bg_gen = s_shared.bg_strip_gen;
+                if (s_shared.bg_strip.valid && s_shared.bg_strip.strip_data &&
+                    s_shared.bg_strip.strip_data_len > 0) {
+                    uint8_t *copy_buf = psram_prefer_malloc(s_shared.bg_strip.strip_data_len);
+                    if (copy_buf) {
+                        memcpy(copy_buf, s_shared.bg_strip.strip_data,
+                               s_shared.bg_strip.strip_data_len);
+                        active_bg = s_shared.bg_strip;
+                        active_bg.strip_data = copy_buf;
+                    }
+                }
+            }
             has_frame = s_shared.has_frame;
             if (has_frame && menu_page == MENU_NONE && !switching_pending && s_shared.bg_rgb888 != NULL) {
                 memcpy(work_fb, s_shared.bg_rgb888, CS_FRAME_RGB888_BYTES);
@@ -2424,6 +2456,8 @@ static void render_task(void *arg)
             cs_alarm_item_t due_item;
             cs_alarm_schedule_t due_sched;
             if (check_local_alarm_due(&due_item, &due_sched)) {
+                api_client_strip_stream_end(bg_stream);
+                bg_stream = NULL;
                 api_client_free_alert(&alert);
                 play_local_alarm(&due_item, &due_sched, work_fb);
                 last_valid = false;
@@ -2436,6 +2470,8 @@ static void render_task(void *arg)
                 esp_timer_get_time() < s_suppress_server_alarm_until_us) {
                 api_client_free_alert(&alert);
             } else {
+                api_client_strip_stream_end(bg_stream);
+                bg_stream = NULL;
                 play_alert_animation(&alert, work_fb);
                 last_valid = false;
                 continue;
@@ -2478,6 +2514,36 @@ static void render_task(void *arg)
                 }
             }
             int64_t now_us = esp_timer_get_time();
+            if (active_bg.valid && bg_cur_rgb888 && bg_scratch565) {
+                uint32_t bg_dur_ms = (active_bg.frame_duration_ms >= 25U)
+                                         ? (uint32_t)active_bg.frame_duration_ms
+                                         : 95U;
+                int64_t bg_step_us = (int64_t)bg_dur_ms * 1000LL;
+                if (!bg_cur_valid || now_us >= bg_next_step_us) {
+                    if (!bg_stream) {
+                        bg_stream = api_client_strip_stream_begin(&active_bg);
+                    }
+                    bool got_bg = (bg_stream != NULL &&
+                                   api_client_strip_stream_next(bg_stream, bg_scratch565));
+                    if (got_bg) {
+                        gfx_rgb565be_to_rgb888(bg_scratch565, CS_FRAME_PIXELS, bg_cur_rgb888);
+                        bg_cur_valid = true;
+                        bg_step++;
+                        if (active_bg.frame_count > 0U &&
+                            (bg_step % active_bg.frame_count) == 0U) {
+                            api_client_strip_stream_end(bg_stream);
+                            bg_stream = NULL;
+                        }
+                    } else {
+                        api_client_strip_stream_end(bg_stream);
+                        bg_stream = NULL;
+                    }
+                    bg_next_step_us = now_us + bg_step_us;
+                }
+                if (bg_cur_valid) {
+                    memcpy(work_fb, bg_cur_rgb888, CS_FRAME_RGB888_BYTES);
+                }
+            }
             if (cur_sig != anim_sig) {
                 anim_sig = cur_sig;
                 anim_start_us = now_us;
@@ -2522,13 +2588,27 @@ static void render_task(void *arg)
         }
 
         uint32_t wait_ms = 100U;
+        if (active_bg.valid && bg_next_step_us > 0 && menu_page == MENU_NONE &&
+            !switching_pending && !admin_pin_copy[0]) {
+            int64_t rem_bg = bg_next_step_us - esp_timer_get_time();
+            if (rem_bg <= 0LL) {
+                wait_ms = 1U;
+            } else {
+                uint32_t r_bg = (uint32_t)((rem_bg + 999LL) / 1000LL);
+                if (r_bg < wait_ms) {
+                    wait_ms = r_bg;
+                }
+            }
+        }
         if (scroll_active && anim_next_step_us > 0) {
             int64_t rem_us = anim_next_step_us - esp_timer_get_time();
             if (rem_us <= 0LL) {
                 wait_ms = 1U;
             } else {
                 uint32_t r_ms = (uint32_t)((rem_us + 999LL) / 1000LL);
-                wait_ms = (r_ms < 250U) ? r_ms : 250U;
+                if (r_ms < wait_ms) {
+                    wait_ms = r_ms;
+                }
             }
         }
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
@@ -3352,11 +3432,16 @@ static void api_task(void *arg)
                     if (strcmp(cur_slot_key, req_slot_key) != 0) {
                         stale_selection = true;
                         api_client_free_alert(&resp->alert);
+                        api_client_free_alert(&resp->bg_strip);
                     } else {
                         bool app_changed = (strcmp(s_shared.active_app_id, store_key) != 0);
                         if (s_shared.bg_rgb888) {
                             memcpy(s_shared.bg_rgb888, resp->bg_rgb888, CS_FRAME_RGB888_BYTES);
                         }
+                        api_client_free_alert(&s_shared.bg_strip);
+                        s_shared.bg_strip = resp->bg_strip;
+                        memset(&resp->bg_strip, 0, sizeof(resp->bg_strip));
+                        s_shared.bg_strip_gen++;
                         snprintf(s_shared.active_app_id, sizeof(s_shared.active_app_id),
                                  "%s", store_key);
                         s_shared.overlay_count = resp->overlay_count;
@@ -3385,6 +3470,7 @@ static void api_task(void *arg)
                 xSemaphoreGive(s_state_mutex);
             } else {
                 api_client_free_alert(&resp->alert);
+                api_client_free_alert(&resp->bg_strip);
             }
 
             if (!s_logged_health) {
@@ -3403,6 +3489,7 @@ static void api_task(void *arg)
             }
         } else {
             api_client_free_alert(&resp->alert);
+            api_client_free_alert(&resp->bg_strip);
             free(resp);
             resp = NULL;
             fail_count++;
@@ -3482,6 +3569,7 @@ static void api_task(void *arg)
                                  warm_slot, wresp->not_modified ? "304" : "200");
                     }
                     api_client_free_alert(&wresp->alert);
+                    api_client_free_alert(&wresp->bg_strip);
                     free(wresp);
                 }
                 bool knob_moved = false;

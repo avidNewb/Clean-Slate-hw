@@ -143,6 +143,7 @@ typedef struct {
     cs_overlay_t overlays[CS_MAX_OVERLAYS];
     size_t overlay_count;
     cs_alert_t alert;
+    cs_alert_t bg_strip;
 } cs_frame_response_t;
 
 typedef struct cs_strip_stream cs_strip_stream_t;
