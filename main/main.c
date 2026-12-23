@@ -3732,6 +3732,26 @@ static void maybe_play_hourly_chime(int *last_chime_hour)
 #endif
 }
 
+static void maybe_confirm_ota_image(void)
+{
+    static bool s_confirmed = false;
+    if (s_confirmed || esp_timer_get_time() < 30000000LL) {
+        return;
+    }
+    s_confirmed = true;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+        ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
+        esp_err_t ota_valid_err = esp_ota_mark_app_valid_cancel_rollback();
+        if (ota_valid_err == ESP_OK) {
+            ESP_LOGI(TAG, "OTA image verified after 30s stable uptime; rollback canceled");
+        } else {
+            ESP_LOGW(TAG, "Failed to confirm OTA image: %s", esp_err_to_name(ota_valid_err));
+        }
+    }
+}
+
 static void api_task(void *arg)
 {
     (void)arg;
@@ -3744,6 +3764,7 @@ static void api_task(void *arg)
 
     while (true) {
         if (!wifi_manager_is_connected()) {
+            ha_mqtt_stop();
             hub75_set_status_indicator(wifi_manager_is_ap_mode()
                                            ? HUB75_STATUS_NONE
                                            : HUB75_STATUS_CONNECTING);
@@ -3751,10 +3772,35 @@ static void api_task(void *arg)
             if (s_render_task) {
                 xTaskNotifyGive(s_render_task);
             }
-            maybe_play_hourly_chime(&last_chime_hour);
-        ha_mqtt_apply_settings();
-        publish_ha_state_now();
+            if (!wifi_manager_is_connected()) {
+                maybe_play_hourly_chime(&last_chime_hour);
+                maybe_confirm_ota_image();
+            }
             continue;
+        }
+
+        int64_t now_us = esp_timer_get_time();
+
+        /* Check for OTA updates first upon Wi-Fi connect before SNTP, config/frame sync, or MQTT */
+        if (s_force_ota_check ||
+            (now_us - last_ota_us >= (int64_t)CONFIG_CS_OTA_CHECK_INTERVAL_SEC * 1000000LL)) {
+            s_force_ota_check = false;
+            last_ota_us = now_us;
+            if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                snprintf(s_shared.ota_status, sizeof(s_shared.ota_status), "checking");
+                s_shared.ota_detail[0] = '\0';
+                xSemaphoreGive(s_state_mutex);
+            }
+            bool update_avail = false;
+            char detail[64] = "";
+            esp_err_t ota_err = api_client_check_and_run_ota(
+                CONFIG_CS_FIRMWARE_VERSION, &update_avail, detail, sizeof(detail), on_ota_progress);
+            if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                snprintf(s_shared.ota_status, sizeof(s_shared.ota_status), "%s",
+                         (ota_err == ESP_OK) ? (update_avail ? "updating" : "up_to_date") : "error");
+                snprintf(s_shared.ota_detail, sizeof(s_shared.ota_detail), "%s", detail);
+                xSemaphoreGive(s_state_mutex);
+            }
         }
 
         if (!sntp_started) {
@@ -3769,8 +3815,6 @@ static void api_task(void *arg)
             ESP_LOGI(TAG, "Online! Open local config at http://%s/ or http://%s.local/",
                      ip, wifi_manager_get_device_id());
         }
-
-        int64_t now_us = esp_timer_get_time();
 
         cs_local_settings_t local;
         settings_store_get(&local);
@@ -3809,27 +3853,6 @@ static void api_task(void *arg)
                 if (any_synced) {
                     s_force_cfg_sync = true;
                 }
-            }
-        }
-
-        if (s_force_ota_check ||
-            (now_us - last_ota_us >= (int64_t)CONFIG_CS_OTA_CHECK_INTERVAL_SEC * 1000000LL)) {
-            s_force_ota_check = false;
-            last_ota_us = now_us;
-            if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                snprintf(s_shared.ota_status, sizeof(s_shared.ota_status), "checking");
-                s_shared.ota_detail[0] = '\0';
-                xSemaphoreGive(s_state_mutex);
-            }
-            bool update_avail = false;
-            char detail[64] = "";
-            esp_err_t ota_err = api_client_check_and_run_ota(
-                CONFIG_CS_FIRMWARE_VERSION, &update_avail, detail, sizeof(detail), on_ota_progress);
-            if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                snprintf(s_shared.ota_status, sizeof(s_shared.ota_status), "%s",
-                         (ota_err == ESP_OK) ? (update_avail ? "updating" : "up_to_date") : "error");
-                snprintf(s_shared.ota_detail, sizeof(s_shared.ota_detail), "%s", detail);
-                xSemaphoreGive(s_state_mutex);
             }
         }
 
@@ -4230,6 +4253,7 @@ static void api_task(void *arg)
         maybe_play_hourly_chime(&last_chime_hour);
         ha_mqtt_apply_settings();
         publish_ha_state_now();
+        maybe_confirm_ota_image();
 
         uint32_t sleep_ms = wait_sec * 1000U;
         if (fetched_ok) {
@@ -4358,16 +4382,4 @@ void app_main(void)
     xTaskCreatePinnedToCore(render_task, "render_task", 8192, NULL, 5, &s_render_task, 1);
     xTaskCreate(input_task, "input_task", 4096, (void *)input_queue, 6, NULL);
     xTaskCreate(api_task, "api_task", 16384, NULL, 4, &s_api_task);
-
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
-    if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
-        ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-        esp_err_t ota_valid_err = esp_ota_mark_app_valid_cancel_rollback();
-        if (ota_valid_err == ESP_OK) {
-            ESP_LOGI(TAG, "OTA image verified after successful boot; rollback canceled");
-        } else {
-            ESP_LOGW(TAG, "Failed to confirm OTA image: %s", esp_err_to_name(ota_valid_err));
-        }
-    }
 }
