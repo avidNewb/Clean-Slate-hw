@@ -8,6 +8,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "mqtt_client.h"
 
 #include "json_min.h"
@@ -17,6 +20,7 @@
 static const char *TAG = "ha_mqtt";
 
 static esp_mqtt_client_handle_t s_client = NULL;
+static SemaphoreHandle_t s_ctrl_mutex = NULL;
 static ha_mqtt_callbacks_t s_cb = {0};
 static bool s_connected = false;
 static char s_dev_id[32] = "cleanslate";
@@ -63,9 +67,11 @@ static void pub_discovery(const char *component, const char *obj_id, const char 
     char safe_name[64];
     json_escape_copy(s_dev_name, safe_name, sizeof(safe_name));
 
-    char payload[768];
+    const size_t cap = 768;
+    char *payload = malloc(cap);
+    if (!payload) return;
     int n = snprintf(
-        payload, sizeof(payload),
+        payload, cap,
         "{\"uniq_id\":\"%s_%s\","
         "\"avty_t\":\"%s/status\","
         "\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mf\":\"Clean Slate\",\"mdl\":\"64x32 Matrix\",\"sw\":\"%s\"},"
@@ -74,9 +80,11 @@ static void pub_discovery(const char *component, const char *obj_id, const char 
         s_base,
         s_dev_id, safe_name, CONFIG_CS_FIRMWARE_VERSION,
         extra_fields);
-    if (n > 0 && (size_t)n < sizeof(payload)) {
+    if (n > 0 && (size_t)n < cap) {
         esp_mqtt_client_publish(s_client, topic, payload, n, 0, 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+    free(payload);
 }
 
 static void pub_trigger_discovery(const char *obj_id, const char *ha_type, const char *subtype, const char *ev_payload, bool enabled)
@@ -93,26 +101,31 @@ static void pub_trigger_discovery(const char *obj_id, const char *ha_type, const
     char safe_name[64];
     json_escape_copy(s_dev_name, safe_name, sizeof(safe_name));
 
-    char payload[512];
+    const size_t cap = 512;
+    char *payload = malloc(cap);
+    if (!payload) return;
     int n = snprintf(
-        payload, sizeof(payload),
+        payload, cap,
         "{\"atype\":\"trigger\",\"type\":\"%s\",\"subtype\":\"%s\","
         "\"topic\":\"%s/remote/event\",\"payload\":\"%s\","
         "\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mf\":\"Clean Slate\",\"mdl\":\"64x32 Matrix\"}}",
         ha_type, subtype,
         s_base, ev_payload,
         s_dev_id, safe_name);
-    if (n > 0 && (size_t)n < sizeof(payload)) {
+    if (n > 0 && (size_t)n < cap) {
         esp_mqtt_client_publish(s_client, topic, payload, n, 0, 1);
     }
+    free(payload);
 }
 
 static void publish_all_discovery(void)
 {
-    char extra[512];
+    const size_t extra_cap = 512;
+    char *extra = malloc(extra_cap);
+    if (!extra) return;
 
     /* 1. Display Light (On/Off + Brightness 0..255) */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Display\",\"ic\":\"mdi:led-strip-variant\","
              "\"cmd_t\":\"%s/display/set\",\"stat_t\":\"%s/display/state\","
              "\"bri_cmd_t\":\"%s/brightness/set\",\"bri_stat_t\":\"%s/brightness/state\",\"bri_scl\":255",
@@ -120,7 +133,7 @@ static void publish_all_discovery(void)
     pub_discovery("light", "display", extra);
 
     /* 2. Active Screen Select */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Screen\",\"ic\":\"mdi:television-guide\","
              "\"cmd_t\":\"%s/screen/set\",\"stat_t\":\"%s/screen/state\","
              "\"ops\":[\"Auto\",\"Clock\",\"CFB\",\"MBB\",\"Weather\",\"Bible VOTD\",\"Birthdays\",\"Holidays\",\"Alarm\",\"Smart Remote\"]",
@@ -128,7 +141,7 @@ static void publish_all_discovery(void)
     pub_discovery("select", "screen", extra);
 
     /* 3. Speaker Volume Number (0..30) */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Speaker Volume\",\"ic\":\"mdi:volume-high\","
              "\"cmd_t\":\"%s/volume/set\",\"stat_t\":\"%s/volume/state\","
              "\"min\":0,\"max\":30,\"step\":1,\"mode\":\"slider\"",
@@ -136,82 +149,71 @@ static void publish_all_discovery(void)
     pub_discovery("number", "volume", extra);
 
     /* 4. Quiet Hours Switch */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Quiet Hours\",\"ic\":\"mdi:weather-night\","
              "\"cmd_t\":\"%s/quiet/set\",\"stat_t\":\"%s/quiet/state\"",
              s_base, s_base);
     pub_discovery("switch", "quiet_hours", extra);
 
     /* 5. Display Message Text (arbitrary text banner on 64x32 matrix) */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Display Message\",\"ic\":\"mdi:message-text\","
              "\"cmd_t\":\"%s/notify\",\"stat_t\":\"%s/notify/state\",\"max\":96",
              s_base, s_base);
     pub_discovery("text", "message", extra);
 
     /* 6. Quick Alarm Time Text (HH:MM or OFF) */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Quick Alarm (HH:MM)\",\"ic\":\"mdi:alarm-plus\","
              "\"cmd_t\":\"%s/alarm/quick\",\"stat_t\":\"%s/alarm/next\",\"max\":16",
              s_base, s_base);
     pub_discovery("text", "quick_alarm", extra);
 
     /* 7. Action Buttons */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Play Fight Song\",\"ic\":\"mdi:music-note\",\"cmd_t\":\"%s/button/song_1\"",
              s_base);
     pub_discovery("button", "song_1", extra);
 
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Play Victory Song\",\"ic\":\"mdi:trophy\",\"cmd_t\":\"%s/button/song_2\"",
              s_base);
     pub_discovery("button", "song_2", extra);
 
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Dismiss Alarm\",\"ic\":\"mdi:alarm-off\",\"cmd_t\":\"%s/button/dismiss_alarm\"",
              s_base);
     pub_discovery("button", "dismiss_alarm", extra);
 
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Ring Alarm Now\",\"ic\":\"mdi:alarm-light\",\"cmd_t\":\"%s/alarm/trigger\"",
              s_base);
     pub_discovery("button", "ring_alarm", extra);
 
     /* 8. Binary Sensor: Alarm Ringing */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Alarm Ringing\",\"ic\":\"mdi:alarm-bell\",\"stat_t\":\"%s/alarm/ringing\"",
              s_base);
     pub_discovery("binary_sensor", "alarm_ringing", extra);
 
     /* 9. Diagnostic Sensors */
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Active App\",\"ic\":\"mdi:apps\",\"stat_t\":\"%s/app/state\"",
              s_base);
     pub_discovery("sensor", "active_app", extra);
 
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Next Alarm\",\"ic\":\"mdi:alarm\",\"stat_t\":\"%s/alarm/next\"",
              s_base);
     pub_discovery("sensor", "next_alarm", extra);
 
-    snprintf(extra, sizeof(extra),
+    snprintf(extra, extra_cap,
              "\"name\":\"Wi-Fi Signal\",\"dev_cla\":\"signal_strength\",\"unit_of_meas\":\"dBm\","
              "\"ent_cat\":\"diagnostic\",\"stat_t\":\"%s/rssi\"",
              s_base);
     pub_discovery("sensor", "rssi", extra);
 
-    /* 10. Smart Remote Device Triggers (only when Smart Remote app is enabled locally) */
-    {
-        cs_local_settings_t loc;
-        settings_store_get(&loc);
-        bool rem_en = loc.ha_remote_enabled;
-        pub_trigger_discovery("remote_1x", "button_short_press", "remote_1x_click", "remote_click_1", rem_en);
-        pub_trigger_discovery("remote_2x", "button_double_press", "remote_2x_click", "remote_click_2", rem_en);
-        pub_trigger_discovery("remote_3x", "button_triple_press", "remote_3x_click", "remote_click_3", rem_en);
-        pub_trigger_discovery("remote_hold", "button_long_press", "remote_hold", "remote_hold", rem_en);
-    }
-
-    /* 11. Smart Remote Click Labels (configurable text entities in HA) */
+    /* 10. Smart Remote Click Labels (configurable text entities in HA) */
     {
         static const struct {
             const char *obj_id;
@@ -225,7 +227,7 @@ static void publish_all_discovery(void)
             { "remote_lbl_4", "Remote Hold Label", "mdi:gesture-tap-hold",      4 },
         };
         for (int i = 0; i < 4; i++) {
-            snprintf(extra, sizeof(extra),
+            snprintf(extra, extra_cap,
                      "\"name\":\"%s\",\"ic\":\"%s\","
                      "\"cmd_t\":\"%s/remote_lbl%u/set\",\"stat_t\":\"%s/remote_lbl%u/state\","
                      "\"max\":11,\"ent_cat\":\"config\"",
@@ -236,7 +238,9 @@ static void publish_all_discovery(void)
         }
     }
 
-    /* 12. Per-Alarm Home Assistant Triggers */
+    free(extra);
+
+    /* 11. Smart Remote Device Triggers + Per-Alarm Home Assistant Triggers */
     ha_mqtt_publish_alarm_discovery();
 
     ESP_LOGI(TAG, "Published Home Assistant MQTT discovery (%s)", s_base);
@@ -245,19 +249,21 @@ static void publish_all_discovery(void)
 static void publish_remote_label_states(void)
 {
     if (!s_client || !s_connected) return;
-    cs_local_settings_t loc;
-    settings_store_get(&loc);
+    cs_local_settings_t *loc = calloc(1, sizeof(*loc));
+    if (!loc) return;
+    settings_store_get(loc);
     const char *vals[4] = {
-        loc.ha_remote_lbl1[0] ? loc.ha_remote_lbl1 : "LIGHTS",
-        loc.ha_remote_lbl2[0] ? loc.ha_remote_lbl2 : "MOVIE",
-        loc.ha_remote_lbl3[0] ? loc.ha_remote_lbl3 : "FAN",
-        loc.ha_remote_lbl4[0] ? loc.ha_remote_lbl4 : "BEDTIME",
+        loc->ha_remote_lbl1[0] ? loc->ha_remote_lbl1 : "LIGHTS",
+        loc->ha_remote_lbl2[0] ? loc->ha_remote_lbl2 : "MOVIE",
+        loc->ha_remote_lbl3[0] ? loc->ha_remote_lbl3 : "FAN",
+        loc->ha_remote_lbl4[0] ? loc->ha_remote_lbl4 : "BEDTIME",
     };
     char topic[96];
     for (int i = 0; i < 4; i++) {
         snprintf(topic, sizeof(topic), "%s/remote_lbl%d/state", s_base, i + 1);
         esp_mqtt_client_publish(s_client, topic, vals[i], 0, 0, 1);
     }
+    free(loc);
 }
 
 static void pub_alarm_trigger_slot(uint8_t slot, const char *phase, const cs_alarm_item_t *item)
@@ -287,9 +293,11 @@ static void pub_alarm_trigger_slot(uint8_t slot, const char *phase, const cs_ala
     char ev_pay[48];
     snprintf(ev_pay, sizeof(ev_pay), "%s:%s", safe_id, phase);
 
-    char payload[512];
+    const size_t cap = 512;
+    char *payload = malloc(cap);
+    if (!payload) return;
     int n = snprintf(
-        payload, sizeof(payload),
+        payload, cap,
         "{\"atype\":\"trigger\",\"type\":\"%s\",\"subtype\":\"%s\","
         "\"topic\":\"%s/alarm/event\",\"payload\":\"%s\","
         "\"dev\":{\"ids\":[\"%s\"],\"name\":\"%s\",\"mf\":\"Clean Slate\",\"mdl\":\"64x32 Matrix\"}}",
@@ -297,28 +305,37 @@ static void pub_alarm_trigger_slot(uint8_t slot, const char *phase, const cs_ala
         subtype,
         s_base, ev_pay,
         s_dev_id, safe_name);
-    if (n > 0 && (size_t)n < sizeof(payload)) {
+    if (n > 0 && (size_t)n < cap) {
         esp_mqtt_client_publish(s_client, topic, payload, n, 0, 1);
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+    free(payload);
 }
 
 void ha_mqtt_publish_alarm_discovery(void)
 {
     if (!s_client || !s_connected) return;
-    cs_local_settings_t loc;
-    settings_store_get(&loc);
-    bool rem_en = loc.ha_remote_enabled;
+    bool rem_en = false;
+    cs_local_settings_t *loc = calloc(1, sizeof(*loc));
+    if (loc) {
+        settings_store_get(loc);
+        rem_en = loc->ha_remote_enabled;
+        free(loc);
+    }
     pub_trigger_discovery("remote_1x", "button_short_press", "remote_1x_click", "remote_click_1", rem_en);
     pub_trigger_discovery("remote_2x", "button_double_press", "remote_2x_click", "remote_click_2", rem_en);
     pub_trigger_discovery("remote_3x", "button_triple_press", "remote_3x_click", "remote_click_3", rem_en);
     pub_trigger_discovery("remote_hold", "button_long_press", "remote_hold", "remote_hold", rem_en);
 
-    cs_alarm_schedule_t sched;
-    settings_store_get_alarms(&sched);
-    for (uint8_t i = 0; i < CS_MAX_LOCAL_ALARMS; i++) {
-        const cs_alarm_item_t *it = (i < sched.count) ? &sched.items[i] : NULL;
-        pub_alarm_trigger_slot(i, "ring", it);
-        pub_alarm_trigger_slot(i, "dismiss", it);
+    cs_alarm_schedule_t *sched = calloc(1, sizeof(*sched));
+    if (sched) {
+        settings_store_get_alarms(sched);
+        for (uint8_t i = 0; i < CS_MAX_LOCAL_ALARMS; i++) {
+            const cs_alarm_item_t *it = (i < sched->count) ? &sched->items[i] : NULL;
+            pub_alarm_trigger_slot(i, "ring", it);
+            pub_alarm_trigger_slot(i, "dismiss", it);
+        }
+        free(sched);
     }
     publish_remote_label_states();
 }
@@ -519,6 +536,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
 
 esp_err_t ha_mqtt_init(const ha_mqtt_callbacks_t *callbacks)
 {
+    if (!s_ctrl_mutex) {
+        s_ctrl_mutex = xSemaphoreCreateMutex();
+    }
     if (callbacks) {
         s_cb = *callbacks;
     }
@@ -526,7 +546,7 @@ esp_err_t ha_mqtt_init(const ha_mqtt_callbacks_t *callbacks)
     return ESP_OK;
 }
 
-void ha_mqtt_stop(void)
+static void ha_mqtt_stop_locked(void)
 {
     s_connected = false;
     if (s_client) {
@@ -538,34 +558,56 @@ void ha_mqtt_stop(void)
     s_last_port = 0;
 }
 
+void ha_mqtt_stop(void)
+{
+    if (s_ctrl_mutex && xSemaphoreTake(s_ctrl_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+        ha_mqtt_stop_locked();
+        xSemaphoreGive(s_ctrl_mutex);
+    } else {
+        ha_mqtt_stop_locked();
+    }
+}
+
 void ha_mqtt_apply_settings(void)
 {
-    cs_local_settings_t cfg;
-    settings_store_get(&cfg);
-    snprintf(s_dev_name, sizeof(s_dev_name), "%s",
-             cfg.device_name[0] ? cfg.device_name : "Clean Slate");
+    if (s_ctrl_mutex && xSemaphoreTake(s_ctrl_mutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return;
+    }
 
-    if (!cfg.mqtt_enabled || !cfg.mqtt_host[0] || !wifi_manager_is_connected()) {
-        ha_mqtt_stop();
+    cs_local_settings_t *cfg = calloc(1, sizeof(*cfg));
+    if (!cfg) {
+        if (s_ctrl_mutex) xSemaphoreGive(s_ctrl_mutex);
+        return;
+    }
+    settings_store_get(cfg);
+    snprintf(s_dev_name, sizeof(s_dev_name), "%s",
+             cfg->device_name[0] ? cfg->device_name : "Clean Slate");
+
+    if (!cfg->mqtt_enabled || !cfg->mqtt_host[0] || !wifi_manager_is_connected()) {
+        ha_mqtt_stop_locked();
+        free(cfg);
+        if (s_ctrl_mutex) xSemaphoreGive(s_ctrl_mutex);
         return;
     }
 
     if (s_client &&
-        strcmp(s_last_host, cfg.mqtt_host) == 0 &&
-        s_last_port == cfg.mqtt_port &&
-        strcmp(s_last_user, cfg.mqtt_user) == 0 &&
-        strcmp(s_last_pass, cfg.mqtt_pass) == 0) {
+        strcmp(s_last_host, cfg->mqtt_host) == 0 &&
+        s_last_port == cfg->mqtt_port &&
+        strcmp(s_last_user, cfg->mqtt_user) == 0 &&
+        strcmp(s_last_pass, cfg->mqtt_pass) == 0) {
+        free(cfg);
+        if (s_ctrl_mutex) xSemaphoreGive(s_ctrl_mutex);
         return;
     }
 
-    ha_mqtt_stop();
+    ha_mqtt_stop_locked();
 
     char uri[128];
-    if (strncmp(cfg.mqtt_host, "mqtt://", 7) == 0 || strncmp(cfg.mqtt_host, "mqtts://", 8) == 0) {
-        snprintf(uri, sizeof(uri), "%s", cfg.mqtt_host);
+    if (strncmp(cfg->mqtt_host, "mqtt://", 7) == 0 || strncmp(cfg->mqtt_host, "mqtts://", 8) == 0) {
+        snprintf(uri, sizeof(uri), "%s", cfg->mqtt_host);
     } else {
-        snprintf(uri, sizeof(uri), "mqtt://%s:%u", cfg.mqtt_host,
-                 (unsigned)(cfg.mqtt_port ? cfg.mqtt_port : 1883U));
+        snprintf(uri, sizeof(uri), "mqtt://%s:%u", cfg->mqtt_host,
+                 (unsigned)(cfg->mqtt_port ? cfg->mqtt_port : 1883U));
     }
 
     char lwt_topic[96];
@@ -576,11 +618,11 @@ void ha_mqtt_apply_settings(void)
     if (strncmp(uri, "mqtts://", 8) == 0) {
         mcfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
     }
-    if (cfg.mqtt_user[0]) {
-        mcfg.credentials.username = cfg.mqtt_user;
+    if (cfg->mqtt_user[0]) {
+        mcfg.credentials.username = cfg->mqtt_user;
     }
-    if (cfg.mqtt_pass[0]) {
-        mcfg.credentials.authentication.password = cfg.mqtt_pass;
+    if (cfg->mqtt_pass[0]) {
+        mcfg.credentials.authentication.password = cfg->mqtt_pass;
     }
     mcfg.session.last_will.topic = lwt_topic;
     mcfg.session.last_will.msg = "offline";
@@ -589,20 +631,26 @@ void ha_mqtt_apply_settings(void)
     mcfg.session.last_will.retain = 1;
     mcfg.buffer.size = 1024;
     mcfg.buffer.out_size = 1024;
+    mcfg.task.stack_size = 8192;
 
     s_client = esp_mqtt_client_init(&mcfg);
     if (!s_client) {
         ESP_LOGE(TAG, "esp_mqtt_client_init failed");
+        free(cfg);
+        if (s_ctrl_mutex) xSemaphoreGive(s_ctrl_mutex);
         return;
     }
     esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
     esp_mqtt_client_start(s_client);
 
-    snprintf(s_last_host, sizeof(s_last_host), "%s", cfg.mqtt_host);
-    s_last_port = cfg.mqtt_port;
-    snprintf(s_last_user, sizeof(s_last_user), "%s", cfg.mqtt_user);
-    snprintf(s_last_pass, sizeof(s_last_pass), "%s", cfg.mqtt_pass);
+    snprintf(s_last_host, sizeof(s_last_host), "%s", cfg->mqtt_host);
+    s_last_port = cfg->mqtt_port;
+    snprintf(s_last_user, sizeof(s_last_user), "%s", cfg->mqtt_user);
+    snprintf(s_last_pass, sizeof(s_last_pass), "%s", cfg->mqtt_pass);
     ESP_LOGI(TAG, "Started Home Assistant MQTT client -> %s", uri);
+
+    free(cfg);
+    if (s_ctrl_mutex) xSemaphoreGive(s_ctrl_mutex);
 }
 
 bool ha_mqtt_is_connected(void)
