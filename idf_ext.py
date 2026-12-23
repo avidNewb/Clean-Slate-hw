@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -24,8 +26,27 @@ def action_extensions(base_actions: dict, project_path: str) -> dict:
         notes: str,
         allow_downgrade: bool,
         no_build: bool,
+        rotate_secret: bool,
+        stage_only: bool,
+        target_device: str,
         check: bool,
     ) -> None:
+        proj = Path(args.project_dir).resolve()
+        if rotate_secret and not no_build and not check:
+            sdkconfig_path = proj / "sdkconfig"
+            if sdkconfig_path.is_file():
+                new_secret = secrets.token_hex(16)
+                content = sdkconfig_path.read_text(encoding="utf-8", errors="ignore")
+                pattern = re.compile(r'^CONFIG_CS_BUILD_SECRET="[^"]*"\s*$', re.MULTILINE)
+                line = f'CONFIG_CS_BUILD_SECRET="{new_secret}"'
+                if pattern.search(content):
+                    updated = pattern.sub(line, content, count=1)
+                else:
+                    sep = "" if content.endswith("\n") else "\n"
+                    updated = f"{content}{sep}{line}\n"
+                sdkconfig_path.write_text(updated, encoding="utf-8")
+                print(f"Rotated CONFIG_CS_BUILD_SECRET ({new_secret[:6]}...)")
+
         if not no_build:
             ensure_build_directory(args, ctx.info_name)
             run_target(
@@ -34,7 +55,6 @@ def action_extensions(base_actions: dict, project_path: str) -> dict:
                 force_progression=GENERATORS[args.generator].get("force_progression", False),
             )
 
-        proj = Path(args.project_dir).resolve()
         build_dir = Path(args.build_dir).resolve()
         script = proj / "scripts" / "push_firmware.py"
         if not script.is_file():
@@ -60,6 +80,10 @@ def action_extensions(base_actions: dict, project_path: str) -> dict:
             cmd.extend(["--notes", notes])
         if allow_downgrade:
             cmd.append("--allow-downgrade")
+        if stage_only:
+            cmd.append("--stage-only")
+        if target_device:
+            cmd.extend(["--target-device", target_device])
         if check:
             cmd.append("--dry-run")
 
@@ -101,6 +125,23 @@ def action_extensions(base_actions: dict, project_path: str) -> dict:
                         "help": "Skip building the app before uploading the existing .bin.",
                         "is_flag": True,
                         "default": False,
+                    },
+                    {
+                        "names": ["--rotate-secret"],
+                        "help": "Generate and embed a fresh CONFIG_CS_BUILD_SECRET before building.",
+                        "is_flag": True,
+                        "default": False,
+                    },
+                    {
+                        "names": ["--stage-only"],
+                        "help": "Upload firmware without changing the active fleet release.",
+                        "is_flag": True,
+                        "default": False,
+                    },
+                    {
+                        "names": ["--target-device"],
+                        "help": "Stage and push firmware ONLY to the specified device_id.",
+                        "default": "",
                     },
                     {
                         "names": ["--check"],

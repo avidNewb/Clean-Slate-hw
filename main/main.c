@@ -22,6 +22,7 @@
 #include "api_client.h"
 #include "dfplayer.h"
 #include "gfx_font.h"
+#include "ha_mqtt.h"
 #include "hub75_driver.h"
 #include "peripherals.h"
 #include "settings_store.h"
@@ -80,6 +81,11 @@ typedef struct {
     char admin_pin[8];
     int64_t admin_pin_until_us;
     int64_t admin_unlocked_until_us;
+    uint8_t admin_pin_fails;
+    int64_t admin_pin_lockout_until_us;
+    char admin_challenge[17];
+    bool admin_knob_approved;
+    char admin_session_token[33];
     bool auto_brightness;
     bool has_frame;
     bool last_quiet_mode;
@@ -99,6 +105,17 @@ typedef struct {
     cs_alert_t pending_alert;
     cs_alert_t bg_strip;
     uint32_t bg_strip_gen;
+    bool ha_display_off;
+    uint8_t ha_last_brightness;
+    char notify_text[128];
+    uint8_t notify_r;
+    uint8_t notify_g;
+    uint8_t notify_b;
+    int64_t notify_start_us;
+    int64_t notify_until_us;
+    bool ha_alarm_pending;
+    cs_alarm_item_t ha_alarm_item;
+    cs_alarm_schedule_t ha_alarm_sched;
 } app_shared_state_t;
 
 static app_shared_state_t s_shared;
@@ -195,6 +212,19 @@ static void rebuild_rotary_slots_locked(const char *preserve_key)
 
     s_shared.rotary_slot_count = api_client_expand_rotary_slots(
         &s_shared.cfg, s_shared.rotary_slots, CS_MAX_ROTARY_SLOTS);
+    /* Always expose local Smart Remote slot when Home Assistant MQTT is enabled (works with zero Azure!) */
+    {
+        cs_local_settings_t loc_mqtt;
+        settings_store_get(&loc_mqtt);
+        if (loc_mqtt.mqtt_enabled && loc_mqtt.ha_remote_enabled &&
+            find_rotary_slot_idx_locked("ha_remote") < 0 &&
+            s_shared.rotary_slot_count < CS_MAX_ROTARY_SLOTS) {
+            cs_rotary_slot_t *sl = &s_shared.rotary_slots[s_shared.rotary_slot_count++];
+            memset(sl, 0, sizeof(*sl));
+            snprintf(sl->key, sizeof(sl->key), "ha_remote");
+            snprintf(sl->app_id, sizeof(sl->app_id), "ha_remote");
+        }
+    }
     if (prev[0]) {
         s_shared.selected_app_idx = find_rotary_slot_idx_locked(prev);
     } else {
@@ -248,6 +278,8 @@ static void format_app_short_label(const char *app_id, char *out, size_t cap)
             src = "BIBLE VERSE";
         } else if (strcmp(app_part, "alarm") == 0) {
             src = "ALARM";
+        } else if (strcmp(app_part, "ha_remote") == 0) {
+            src = "SMART REMOTE";
         } else {
             src = app_part;
         }
@@ -412,6 +444,16 @@ static bool cache_apply_app_locked(const char *target_app_id)
     const char *lookup = (target_app_id && target_app_id[0])
                              ? target_app_id
                              : (s_shared.auto_app_id[0] ? s_shared.auto_app_id : NULL);
+    if (lookup && strcmp(lookup, "ha_remote") == 0) {
+        s_shared.overlay_count = 0;
+        s_shared.has_frame = true;
+        api_client_free_alert(&s_shared.bg_strip);
+        s_shared.bg_strip_gen++;
+        snprintf(s_shared.active_app_id, sizeof(s_shared.active_app_id), "ha_remote");
+        s_shared.switching_pending = false;
+        s_shared.switching_label[0] = '\0';
+        return true;
+    }
     if (s_frame_cache && lookup && s_shared.bg_rgb888) {
         for (int i = 0; i < CS_MAX_ROTARY_SLOTS; i++) {
             app_frame_cache_entry_t *e = &s_frame_cache[i];
@@ -908,6 +950,12 @@ static void activate_temp_override(const char *slot_key, uint32_t duration_sec)
     if (s_render_task) {
         xTaskNotifyGive(s_render_task);
     }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        rebuild_rotary_slots_locked(NULL);
+        xSemaphoreGive(s_state_mutex);
+    }
+    ha_mqtt_apply_settings();
+    ha_mqtt_publish_alarm_discovery();
 }
 
 static void portal_on_show_temp_app(const char *app_id, uint32_t duration_sec)
@@ -945,6 +993,12 @@ static void portal_on_set_pinned_app(const char *app_id)
     if (s_render_task) {
         xTaskNotifyGive(s_render_task);
     }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        rebuild_rotary_slots_locked(NULL);
+        xSemaphoreGive(s_state_mutex);
+    }
+    ha_mqtt_apply_settings();
+    ha_mqtt_publish_alarm_discovery();
 }
 
 static void portal_on_settings_updated(const cs_local_settings_t *settings, const char *pinned_app)
@@ -1123,14 +1177,51 @@ static void portal_on_request_refresh(void)
     if (s_render_task) {
         xTaskNotifyGive(s_render_task);
     }
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        rebuild_rotary_slots_locked(NULL);
+        xSemaphoreGive(s_state_mutex);
+    }
+    ha_mqtt_apply_settings();
+    ha_mqtt_publish_alarm_discovery();
 }
 
-static bool portal_is_admin_unlocked(void)
+static void generate_hex_token(char *out, size_t hex_len)
 {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < hex_len; i += 8U) {
+        uint32_t r = esp_random();
+        for (size_t j = 0; j < 8U && (i + j) < hex_len; j++) {
+            out[i + j] = hex[(r >> (j * 4U)) & 0x0FU];
+        }
+    }
+    out[hex_len] = '\0';
+}
+
+static bool ct_str_eq(const char *a, const char *b, size_t len)
+{
+    if (!a || !b) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+static bool portal_verify_admin_session(const char *token)
+{
+    if (!token || strlen(token) != 32U) {
+        return false;
+    }
     bool unlocked = false;
     int64_t now_us = esp_timer_get_time();
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        unlocked = (s_shared.admin_unlocked_until_us > now_us);
+        if (s_shared.admin_unlocked_until_us > now_us &&
+            s_shared.admin_session_token[0] != '\0' &&
+            ct_str_eq(token, s_shared.admin_session_token, 32U)) {
+            unlocked = true;
+        }
         xSemaphoreGive(s_state_mutex);
     }
     return unlocked;
@@ -1147,49 +1238,417 @@ static bool portal_is_admin_pin_active(void)
     return active;
 }
 
-static void portal_on_request_admin_pin(void)
+static bool portal_on_request_admin_pin(char *out_challenge, size_t cap, uint32_t *retry_after_sec_out)
 {
+    if (out_challenge && cap > 0) {
+        out_challenge[0] = '\0';
+    }
+    if (retry_after_sec_out) {
+        *retry_after_sec_out = 0;
+    }
     int64_t now_us = esp_timer_get_time();
-    uint32_t code = esp_random() % 10000U;
+    bool ok = false;
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        snprintf(s_shared.admin_pin, sizeof(s_shared.admin_pin), "%04lu", (unsigned long)code);
-        s_shared.admin_pin_until_us = now_us + 60000000LL;
+        if (s_shared.admin_pin_lockout_until_us > now_us) {
+            if (retry_after_sec_out) {
+                int64_t rem = (s_shared.admin_pin_lockout_until_us - now_us + 999999LL) / 1000000LL;
+                *retry_after_sec_out = (rem > 0) ? (uint32_t)rem : 1U;
+            }
+        } else {
+            uint32_t code = esp_random() % 1000000U;
+            snprintf(s_shared.admin_pin, sizeof(s_shared.admin_pin), "%06lu", (unsigned long)code);
+            s_shared.admin_pin_until_us = now_us + 60000000LL;
+            s_shared.admin_pin_fails = 0;
+            s_shared.admin_knob_approved = false;
+            generate_hex_token(s_shared.admin_challenge, 16U);
+            if (out_challenge && cap > 0) {
+                snprintf(out_challenge, cap, "%s", s_shared.admin_challenge);
+            }
+            ok = true;
+        }
         xSemaphoreGive(s_state_mutex);
     }
-    ESP_LOGI(TAG, "Admin unlock PIN displayed on matrix (60s window)");
-    if (s_render_task) {
-        xTaskNotifyGive(s_render_task);
+    if (ok) {
+        ESP_LOGI(TAG, "Admin unlock PIN displayed on matrix (60s window)");
+        if (s_render_task) {
+            xTaskNotifyGive(s_render_task);
+        }
     }
+    return ok;
 }
 
-static bool portal_on_verify_admin_pin(const char *pin)
+static int portal_on_verify_admin_pin(const char *pin,
+                                      char *out_token,
+                                      size_t token_cap,
+                                      uint32_t *retry_after_sec_out)
 {
-    if (!pin || strlen(pin) != 4U) {
-        return false;
+    if (out_token && token_cap > 0) {
+        out_token[0] = '\0';
     }
-    bool ok = false;
+    if (retry_after_sec_out) {
+        *retry_after_sec_out = 0;
+    }
+    int result = 0;
     int64_t now_us = esp_timer_get_time();
+    bool wake_render = false;
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_shared.admin_pin[0] != '\0' && s_shared.admin_pin_until_us > now_us) {
-            uint8_t diff = 0;
-            for (int i = 0; i < 4; i++) {
-                diff |= (uint8_t)(s_shared.admin_pin[i] ^ pin[i]);
+        if (s_shared.admin_pin_lockout_until_us > now_us) {
+            if (retry_after_sec_out) {
+                int64_t rem = (s_shared.admin_pin_lockout_until_us - now_us + 999999LL) / 1000000LL;
+                *retry_after_sec_out = (rem > 0) ? (uint32_t)rem : 1U;
             }
-            if (diff == 0U) {
-                ok = true;
+            result = -1;
+        } else if (s_shared.admin_pin[0] != '\0' && s_shared.admin_pin_until_us > now_us) {
+            if (pin && strlen(pin) == 6U && ct_str_eq(s_shared.admin_pin, pin, 6U)) {
                 s_shared.admin_pin[0] = '\0';
                 s_shared.admin_pin_until_us = 0;
+                s_shared.admin_pin_fails = 0;
+                s_shared.admin_knob_approved = false;
+                s_shared.admin_challenge[0] = '\0';
+                generate_hex_token(s_shared.admin_session_token, 32U);
                 s_shared.admin_unlocked_until_us = now_us + 300000000LL; /* 5 minutes */
+                if (out_token && token_cap > 0) {
+                    snprintf(out_token, token_cap, "%s", s_shared.admin_session_token);
+                }
                 snprintf(s_shared.toast_text, sizeof(s_shared.toast_text), "UNLOCKED");
                 s_shared.toast_until_us = now_us + 1500000LL;
+                wake_render = true;
+                result = 1;
+            } else {
+                s_shared.admin_pin_fails++;
+                if (s_shared.admin_pin_fails >= 5U) {
+                    s_shared.admin_pin[0] = '\0';
+                    s_shared.admin_pin_until_us = 0;
+                    s_shared.admin_challenge[0] = '\0';
+                    s_shared.admin_knob_approved = false;
+                    s_shared.admin_pin_lockout_until_us = now_us + 60000000LL;
+                    if (retry_after_sec_out) {
+                        *retry_after_sec_out = 60U;
+                    }
+                    wake_render = true;
+                    result = -1;
+                }
             }
         }
         xSemaphoreGive(s_state_mutex);
     }
-    if (ok && s_render_task) {
+    if (wake_render && s_render_task) {
         xTaskNotifyGive(s_render_task);
     }
+    return result;
+}
+
+static bool portal_on_claim_admin_session(const char *challenge, char *out_token, size_t token_cap)
+{
+    if (!challenge || strlen(challenge) != 16U || !out_token || token_cap < 33U) {
+        return false;
+    }
+    out_token[0] = '\0';
+    bool ok = false;
+    int64_t now_us = esp_timer_get_time();
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (s_shared.admin_knob_approved &&
+            s_shared.admin_unlocked_until_us > now_us &&
+            s_shared.admin_challenge[0] != '\0' &&
+            ct_str_eq(challenge, s_shared.admin_challenge, 16U)) {
+            snprintf(out_token, token_cap, "%s", s_shared.admin_session_token);
+            s_shared.admin_knob_approved = false;
+            s_shared.admin_challenge[0] = '\0';
+            ok = true;
+        }
+        xSemaphoreGive(s_state_mutex);
+    }
     return ok;
+}
+
+static const char *ha_app_id_to_screen_label(const char *app_id)
+{
+    if (!app_id || !app_id[0]) return "Auto";
+    if (strncmp(app_id, "clock", 5) == 0) return "Clock";
+    if (strncmp(app_id, "cfb_scoreboard", 14) == 0) return "CFB";
+    if (strncmp(app_id, "cbb_scoreboard", 14) == 0) return "MBB";
+    if (strncmp(app_id, "weather", 7) == 0) return "Weather";
+    if (strncmp(app_id, "bible_votd", 10) == 0) return "Bible VOTD";
+    if (strncmp(app_id, "birthdays", 9) == 0) return "Birthdays";
+    if (strncmp(app_id, "holidays", 8) == 0) return "Holidays";
+    if (strncmp(app_id, "alarm", 5) == 0) return "Alarm";
+    if (strncmp(app_id, "ha_remote", 9) == 0) return "Smart Remote";
+    return "Auto";
+}
+
+static const char *ha_screen_label_to_app_id(const char *label)
+{
+    if (!label || !label[0] || strcasecmp(label, "Auto") == 0) return "";
+    if (strcasecmp(label, "Clock") == 0) return "clock";
+    if (strcasecmp(label, "CFB") == 0) return "cfb_scoreboard";
+    if (strcasecmp(label, "MBB") == 0) return "cbb_scoreboard";
+    if (strcasecmp(label, "Weather") == 0) return "weather";
+    if (strcasecmp(label, "Bible VOTD") == 0) return "bible_votd";
+    if (strcasecmp(label, "Birthdays") == 0) return "birthdays";
+    if (strcasecmp(label, "Holidays") == 0) return "holidays";
+    if (strcasecmp(label, "Alarm") == 0) return "alarm";
+    if (strcasecmp(label, "Smart Remote") == 0) return "ha_remote";
+    return "";
+}
+
+static void format_next_alarm_str(char *out, size_t cap)
+{
+    cs_alarm_schedule_t sched;
+    settings_store_get_alarms(&sched);
+    for (uint8_t i = 0; i < sched.count; i++) {
+        if (sched.items[i].enabled) {
+            snprintf(out, cap, "%02u:%02u %s",
+                     (unsigned)sched.items[i].hour,
+                     (unsigned)sched.items[i].minute,
+                     sched.items[i].label[0] ? sched.items[i].label : "ALARM");
+            return;
+        }
+    }
+    snprintf(out, cap, "None");
+}
+
+static void publish_ha_state_now(void)
+{
+    if (!ha_mqtt_is_connected()) return;
+    cs_local_settings_t local;
+    settings_store_get(&local);
+
+    bool disp_on = true;
+    char active_app[64] = "";
+    char pinned_slot[64] = "";
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+        disp_on = !s_shared.ha_display_off;
+        snprintf(active_app, sizeof(active_app), "%s", s_shared.active_app_id);
+        snprintf(pinned_slot, sizeof(pinned_slot), "%s", current_effective_slot_locked());
+        xSemaphoreGive(s_state_mutex);
+    }
+
+    char next_al[40] = "None";
+    format_next_alarm_str(next_al, sizeof(next_al));
+
+    uint8_t bri = (local.brightness_override >= 0)
+                      ? (uint8_t)local.brightness_override
+                      : 180U;
+    wifi_ap_record_t ap = {0};
+    int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? (int)ap.rssi : 0;
+
+    ha_mqtt_state_t st = {
+        .display_on = disp_on,
+        .brightness = disp_on ? bri : 0U,
+        .screen_label = ha_app_id_to_screen_label(pinned_slot[0] ? pinned_slot : ""),
+        .volume = local.df_volume,
+        .quiet_enabled = local.quiet_enabled,
+        .alarm_ringing = s_alarm_ringing,
+        .active_app = active_app[0] ? active_app : "clock",
+        .next_alarm = next_al,
+        .rssi = rssi,
+    };
+    ha_mqtt_publish_state(&st);
+}
+
+static void ha_on_display_power(bool on)
+{
+    cs_local_settings_t local;
+    settings_store_get(&local);
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_shared.ha_display_off = !on;
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (!on) {
+        hub75_set_brightness(0);
+    } else {
+        uint8_t b = (local.brightness_override > 0) ? (uint8_t)local.brightness_override : 180U;
+        hub75_set_brightness(b);
+    }
+    if (s_render_task) xTaskNotifyGive(s_render_task);
+    publish_ha_state_now();
+}
+
+static void ha_on_brightness(uint8_t brightness)
+{
+    cs_local_settings_t local;
+    settings_store_get(&local);
+    local.brightness_override = (int)brightness;
+    settings_store_save(&local);
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_shared.ha_display_off = (brightness == 0);
+        s_shared.ha_last_brightness = brightness;
+        s_shared.cfg.brightness_override = (int)brightness;
+#if CONFIG_CS_ENABLE_LIGHT_SENSOR
+        s_shared.auto_brightness = false;
+#endif
+        xSemaphoreGive(s_state_mutex);
+    }
+    hub75_set_brightness(brightness);
+    if (s_render_task) xTaskNotifyGive(s_render_task);
+    publish_ha_state_now();
+}
+
+static void ha_on_select_screen(const char *screen_label)
+{
+    const char *app_id = ha_screen_label_to_app_id(screen_label);
+    portal_on_set_pinned_app(app_id);
+    publish_ha_state_now();
+}
+
+static void ha_on_volume(uint8_t volume)
+{
+    cs_local_settings_t local;
+    settings_store_get(&local);
+    local.df_volume = (volume > 30U) ? 30U : volume;
+    settings_store_save(&local);
+#if CONFIG_CS_ENABLE_DFPLAYER
+    dfplayer_set_volume(local.df_volume);
+#endif
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        s_shared.menu_vol = local.df_volume;
+        xSemaphoreGive(s_state_mutex);
+    }
+    publish_ha_state_now();
+}
+
+static void ha_on_quiet_mode(bool enabled)
+{
+    cs_local_settings_t local;
+    settings_store_get(&local);
+    local.quiet_enabled = enabled;
+    local.cloud_sync_pending = true;
+    settings_store_save(&local);
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_shared.cfg.quiet_enabled = enabled;
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (s_api_task) xTaskNotifyGive(s_api_task);
+    publish_ha_state_now();
+}
+
+static void ha_on_notify_text(const char *text, uint8_t r, uint8_t g, uint8_t b,
+                              uint16_t duration_sec, uint8_t sound_folder, uint8_t sound_track)
+{
+    int64_t now_us = esp_timer_get_time();
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        if (!text || !text[0]) {
+            s_shared.notify_text[0] = '\0';
+            s_shared.notify_until_us = 0;
+        } else {
+            snprintf(s_shared.notify_text, sizeof(s_shared.notify_text), "%s", text);
+            for (char *p = s_shared.notify_text; *p; p++) {
+                *p = (char)toupper((unsigned char)*p);
+            }
+            s_shared.notify_r = r;
+            s_shared.notify_g = g;
+            s_shared.notify_b = b;
+            s_shared.notify_start_us = now_us;
+            s_shared.notify_until_us = now_us + (int64_t)duration_sec * 1000000LL;
+        }
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (sound_folder > 0 && sound_track > 0) {
+        play_df_cue(sound_folder, sound_track, false);
+    }
+    if (s_render_task) xTaskNotifyGive(s_render_task);
+}
+
+static void ha_on_button(const char *button_id)
+{
+    if (!button_id) return;
+    if (strcmp(button_id, "song_1") == 0) {
+        play_manual_song(0);
+    } else if (strcmp(button_id, "song_2") == 0) {
+        play_manual_song(1);
+    } else if (strcmp(button_id, "dismiss_alarm") == 0) {
+        if (s_alert_playing) {
+            s_dismiss_alert = true;
+        }
+#if CONFIG_CS_ENABLE_DFPLAYER
+        dfplayer_stop();
+#endif
+        publish_ha_state_now();
+    }
+}
+
+static void ha_on_trigger_alarm(const char *label, uint8_t folder, uint8_t track, uint16_t duration_sec)
+{
+    cs_alarm_schedule_t sched;
+    settings_store_get_alarms(&sched);
+    cs_alarm_item_t item;
+    memset(&item, 0, sizeof(item));
+    item.enabled = true;
+    item.folder = (folder > 0) ? folder : 4;
+    item.track = (track > 0) ? track : 1;
+    item.theme_id = 0;
+    snprintf(item.id, sizeof(item.id), "ha_trig");
+    snprintf(item.label, sizeof(item.label), "%s", (label && label[0]) ? label : "HA ALARM!");
+    sched.duration_minutes = (uint8_t)((duration_sec + 59U) / 60U);
+    if (sched.duration_minutes < 1U) sched.duration_minutes = 1U;
+    if (sched.duration_minutes > 15U) sched.duration_minutes = 15U;
+
+    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        s_shared.ha_alarm_item = item;
+        s_shared.ha_alarm_sched = sched;
+        s_shared.ha_alarm_pending = true;
+        xSemaphoreGive(s_state_mutex);
+    }
+    if (s_render_task) xTaskNotifyGive(s_render_task);
+}
+
+static void ha_on_quick_alarm(const char *hhmm_or_off)
+{
+    if (!hhmm_or_off) return;
+    cs_alarm_schedule_t sched;
+    settings_store_get_alarms(&sched);
+
+    if (strcasecmp(hhmm_or_off, "OFF") == 0 || strcasecmp(hhmm_or_off, "NONE") == 0 ||
+        strcasecmp(hhmm_or_off, "CLEAR") == 0 || !hhmm_or_off[0]) {
+        uint8_t dst = 0;
+        for (uint8_t i = 0; i < sched.count; i++) {
+            if (strcmp(sched.items[i].id, "ha_quick") != 0) {
+                if (dst != i) sched.items[dst] = sched.items[i];
+                dst++;
+            }
+        }
+        sched.count = dst;
+        settings_store_save_alarms(&sched);
+        show_toast("ALARM CLR", 1200);
+        publish_ha_state_now();
+        return;
+    }
+
+    int hh = -1, mm = -1;
+    if (sscanf(hhmm_or_off, "%d:%d", &hh, &mm) == 2 &&
+        hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        int slot = -1;
+        for (uint8_t i = 0; i < sched.count; i++) {
+            if (strcmp(sched.items[i].id, "ha_quick") == 0) {
+                slot = (int)i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            if (sched.count >= CS_MAX_LOCAL_ALARMS) {
+                slot = CS_MAX_LOCAL_ALARMS - 1;
+            } else {
+                slot = (int)sched.count++;
+            }
+        }
+        cs_alarm_item_t *it = &sched.items[slot];
+        memset(it, 0, sizeof(*it));
+        it->enabled = true;
+        it->repeat = false;
+        it->hour = (uint8_t)hh;
+        it->minute = (uint8_t)mm;
+        it->folder = 4;
+        it->track = 1;
+        it->theme_id = 0;
+        snprintf(it->id, sizeof(it->id), "ha_quick");
+        snprintf(it->label, sizeof(it->label), "ALARM");
+        sched.app_enabled = true;
+        settings_store_save_alarms(&sched);
+        char msg[24];
+        snprintf(msg, sizeof(msg), "ALM %02d:%02d", hh, mm);
+        show_toast(msg, 1500);
+        publish_ha_state_now();
+    }
 }
 
 static bool is_quiet_now(void)
@@ -1856,6 +2315,7 @@ static void play_alert_animation(cs_alert_t *alert, uint8_t *work_fb)
     s_dismiss_alert = false;
     s_alarm_ringing = false;
     s_alert_playing = false;
+    publish_ha_state_now();
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         update_fast_click_locked();
         xSemaphoreGive(s_state_mutex);
@@ -2056,6 +2516,8 @@ static void play_local_alarm(const cs_alarm_item_t *item,
     s_dismiss_alert = false;
     s_suppress_server_alarm_until_us = esp_timer_get_time() + (int64_t)(max_dur_s + 60U) * 1000000LL;
     peripherals_set_fast_click(true);
+    ha_mqtt_publish_alarm_event(item, "ring");
+    publish_ha_state_now();
 
     /* Auto-disable one-time alarms immediately on trigger (like a phone) and wake api_task to sync right away */
     if (!item->repeat && item->id[0]) {
@@ -2213,6 +2675,8 @@ static void play_local_alarm(const cs_alarm_item_t *item,
     s_dismiss_alert = false;
     s_alarm_ringing = false;
     s_alert_playing = false;
+    ha_mqtt_publish_alarm_event(item, "dismiss");
+    publish_ha_state_now();
     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         update_fast_click_locked();
         xSemaphoreGive(s_state_mutex);
@@ -2222,6 +2686,40 @@ static void play_local_alarm(const cs_alarm_item_t *item,
 
     if (item->post_action == CS_ALARM_POST_BIBLE_VOTD) {
         activate_temp_override("bible_votd", (uint32_t)post_mins * 60U);
+    }
+}
+
+static void render_local_ha_remote(uint8_t *fb)
+{
+    cs_local_settings_t loc;
+    settings_store_get(&loc);
+    const char *tags[4] = {"1X", "2X", "3X", "HD"};
+    const char *labels[4] = {
+        loc.ha_remote_lbl1[0] ? loc.ha_remote_lbl1 : "LIGHTS",
+        loc.ha_remote_lbl2[0] ? loc.ha_remote_lbl2 : "MOVIE",
+        loc.ha_remote_lbl3[0] ? loc.ha_remote_lbl3 : "FAN",
+        loc.ha_remote_lbl4[0] ? loc.ha_remote_lbl4 : "BEDTIME",
+    };
+    const uint8_t cols[4][3] = {
+        {255, 195, 55},
+        {70, 215, 255},
+        {95, 235, 145},
+        {190, 130, 255},
+    };
+    gfx_fill_rect(fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 0, 0, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 4, 7, 14);
+    for (int i = 0; i < 4; i++) {
+        int y0 = i * 8;
+        if (i > 0) {
+            gfx_fill_rect(fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 0, y0 - 1, CS_FRAME_WIDTH, 1, 18, 24, 38);
+        }
+        gfx_fill_rect(fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 0, y0, 2, 7, cols[i][0], cols[i][1], cols[i][2]);
+        gfx_draw_text_aligned(fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 4, y0 + 1, tags[i],
+                              GFX_FONT_3X5, GFX_ALIGN_LEFT, cols[i][0], cols[i][1], cols[i][2]);
+        char up[16];
+        snprintf(up, sizeof(up), "%.11s", labels[i]);
+        for (char *p = up; *p; p++) *p = (char)toupper((unsigned char)*p);
+        gfx_draw_text_aligned(fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 15, y0 + 1, up,
+                              GFX_FONT_3X5, GFX_ALIGN_LEFT, 235, 242, 255);
     }
 }
 
@@ -2384,6 +2882,15 @@ static void render_task(void *arg)
         int64_t toast_until = 0;
         char admin_pin_copy[8] = {0};
         bool click_screens_avail = false;
+        bool is_local_ha_remote = false;
+        bool ha_display_off = false;
+        char notify_copy[128] = "";
+        uint8_t notify_r = 255, notify_g = 215, notify_b = 0;
+        int64_t notify_start_us = 0;
+        int64_t notify_until_us = 0;
+        bool ha_alarm_due = false;
+        cs_alarm_item_t ha_alarm_item;
+        cs_alarm_schedule_t ha_alarm_sched;
 
         if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
             if (s_shared.pending_alert.valid) {
@@ -2411,6 +2918,24 @@ static void render_task(void *arg)
                 toast_until = s_shared.toast_until_us;
             } else {
                 s_shared.toast_text[0] = '\0';
+            }
+            ha_display_off = s_shared.ha_display_off;
+            if (s_shared.notify_text[0] && s_shared.notify_until_us > snap_now_us) {
+                snprintf(notify_copy, sizeof(notify_copy), "%s", s_shared.notify_text);
+                notify_r = s_shared.notify_r;
+                notify_g = s_shared.notify_g;
+                notify_b = s_shared.notify_b;
+                notify_start_us = s_shared.notify_start_us;
+                notify_until_us = s_shared.notify_until_us;
+            } else if (s_shared.notify_text[0]) {
+                s_shared.notify_text[0] = '\0';
+                s_shared.notify_until_us = 0;
+            }
+            if (s_shared.ha_alarm_pending) {
+                ha_alarm_due = true;
+                ha_alarm_item = s_shared.ha_alarm_item;
+                ha_alarm_sched = s_shared.ha_alarm_sched;
+                s_shared.ha_alarm_pending = false;
             }
             if (s_shared.bg_strip_gen != active_bg_gen) {
                 api_client_strip_stream_end(bg_stream);
@@ -2445,8 +2970,19 @@ static void render_task(void *arg)
                 char base_app[32] = {0};
                 active_base_app_locked(base_app, sizeof(base_app));
                 click_screens_avail = api_client_get_click_screens(base_app, NULL);
+                is_local_ha_remote = (strcmp(base_app, "ha_remote") == 0);
             }
             xSemaphoreGive(s_state_mutex);
+        }
+
+        if (ha_alarm_due) {
+            api_client_strip_stream_end(bg_stream);
+            bg_stream = NULL;
+            api_client_free_alert(&alert);
+            play_local_alarm(&ha_alarm_item, &ha_alarm_sched, work_fb);
+            publish_ha_state_now();
+            last_valid = false;
+            continue;
         }
 
         /* Check local SNTP alarms every 250ms (triggers right at :00 without adding jitter to 30ms scrolling) */
@@ -2492,6 +3028,8 @@ static void render_task(void *arg)
             render_menu_overlay(work_fb, menu_page, menu_edit, menu_vol, menu_bright, menu_tz_idx);
         } else if (switching_pending) {
             render_switching_overlay(work_fb, switching_label);
+        } else if (is_local_ha_remote) {
+            render_local_ha_remote(work_fb);
         } else if (!has_frame || (wifi_manager_is_ap_mode() && !wifi_manager_is_connected())) {
             render_local_fallback(work_fb);
         } else {
@@ -2575,7 +3113,30 @@ static void render_task(void *arg)
             }
         }
 
-        if (toast[0] && toast_until > esp_timer_get_time()) {
+        if (ha_display_off && !admin_pin_copy[0] && menu_page == MENU_NONE && !notify_copy[0]) {
+            memset(work_fb, 0, CS_FRAME_RGB888_BYTES);
+        } else if (notify_copy[0] && notify_until_us > esp_timer_get_time()) {
+            memset(work_fb, 0, CS_FRAME_RGB888_BYTES);
+            gfx_fill_rect(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 0, 0, CS_FRAME_WIDTH, 1, notify_r, notify_g, notify_b);
+            gfx_fill_rect(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 0, 31, CS_FRAME_WIDTH, 1, notify_r, notify_g, notify_b);
+            gfx_draw_text_aligned(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT,
+                                  32, 3, "MESSAGE", GFX_FONT_3X5, GFX_ALIGN_CENTER, 140, 175, 220);
+            int tw = gfx_measure_text(notify_copy, GFX_FONT_5X7);
+            if (tw <= 60) {
+                gfx_draw_text_aligned(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT,
+                                      32, 13, notify_copy, GFX_FONT_5X7, GFX_ALIGN_CENTER,
+                                      notify_r, notify_g, notify_b);
+            } else {
+                int64_t el_ms = (esp_timer_get_time() - notify_start_us) / 1000LL;
+                int span = CS_FRAME_WIDTH + tw + 16;
+                int off = (el_ms > 0) ? (int)((el_ms / 40LL) % span) : 0;
+                gfx_draw_text_aligned(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT,
+                                      CS_FRAME_WIDTH - off, 13, notify_copy, GFX_FONT_5X7,
+                                      GFX_ALIGN_LEFT, notify_r, notify_g, notify_b);
+                scroll_active = true;
+                anim_next_step_us = esp_timer_get_time() + 40000LL;
+            }
+        } else if (toast[0] && toast_until > esp_timer_get_time()) {
             gfx_fill_rect(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT, 4, 21, 56, 10, 8, 14, 26);
             gfx_draw_text_aligned(work_fb, CS_FRAME_WIDTH, CS_FRAME_HEIGHT,
                                   32, 23, toast, GFX_FONT_3X5, GFX_ALIGN_CENTER, 110, 235, 165);
@@ -2839,15 +3400,23 @@ static void input_task(void *arg)
                             wake_api = true;
                         }
                     } else if (ev.type == CS_INPUT_BTN_LONG) {
-                        in_menu = true;
-                        s_shared.menu_page = MENU_VOLUME;
-                        s_shared.menu_edit = false;
-                        s_shared.menu_vol = cur_cfg.df_volume;
-                        s_shared.menu_bright = cur_cfg.brightness_override;
-                        s_shared.menu_tz_idx = find_menu_tz_index(cur_cfg.timezone);
-                        s_shared.last_menu_us = esp_timer_get_time();
-                        wake_render = true;
-                        ESP_LOGI(TAG, "Button long press: opened on-device Settings menu (VOLUME)");
+                        char cur_base[32] = {0};
+                        active_base_app_locked(cur_base, sizeof(cur_base));
+                        if (strcmp(cur_base, "ha_remote") == 0) {
+                            ha_mqtt_publish_remote_event("remote_hold");
+                            toast_msg = "REMOTE HOLD";
+                            wake_render = true;
+                        } else {
+                            in_menu = true;
+                            s_shared.menu_page = MENU_VOLUME;
+                            s_shared.menu_edit = false;
+                            s_shared.menu_vol = cur_cfg.df_volume;
+                            s_shared.menu_bright = cur_cfg.brightness_override;
+                            s_shared.menu_tz_idx = find_menu_tz_index(cur_cfg.timezone);
+                            s_shared.last_menu_us = esp_timer_get_time();
+                            wake_render = true;
+                            ESP_LOGI(TAG, "Button long press: opened on-device Settings menu (VOLUME)");
+                        }
                     }
                 }
                 update_fast_click_locked();
@@ -2862,7 +3431,10 @@ static void input_task(void *arg)
                     if (s_shared.admin_pin[0] != '\0' && s_shared.admin_pin_until_us > now_btn_us) {
                         s_shared.admin_pin[0] = '\0';
                         s_shared.admin_pin_until_us = 0;
+                        s_shared.admin_pin_fails = 0;
+                        generate_hex_token(s_shared.admin_session_token, 32U);
                         s_shared.admin_unlocked_until_us = now_btn_us + 300000000LL;
+                        s_shared.admin_knob_approved = true;
                         snprintf(s_shared.toast_text, sizeof(s_shared.toast_text), "UNLOCKED");
                         s_shared.toast_until_us = now_btn_us + 1500000LL;
                         unlocked_via_knob = true;
@@ -2882,24 +3454,70 @@ static void input_task(void *arg)
 #endif
                     ESP_LOGI(TAG, "Alert dismissed via button press");
                 } else if (ev.type == CS_INPUT_BTN_SHORT) {
+                    bool dismissed_notify = false;
+                    bool on_ha_remote = false;
                     bool cycled_screen = false;
                     if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                        cycled_screen = cycle_click_screen_locked();
-                        if (cycled_screen) {
-                            update_fast_click_locked();
+                        if (s_shared.notify_text[0] && s_shared.notify_until_us > esp_timer_get_time()) {
+                            s_shared.notify_text[0] = '\0';
+                            s_shared.notify_until_us = 0;
+                            dismissed_notify = true;
+                        } else {
+                            char cur_base[32] = {0};
+                            active_base_app_locked(cur_base, sizeof(cur_base));
+                            if (strcmp(cur_base, "ha_remote") == 0) {
+                                on_ha_remote = true;
+                            } else {
+                                cycled_screen = cycle_click_screen_locked();
+                                if (cycled_screen) {
+                                    update_fast_click_locked();
+                                }
+                            }
                         }
                         xSemaphoreGive(s_state_mutex);
                     }
-                    if (cycled_screen) {
+                    if (dismissed_notify) {
+                        wake_render = true;
+                    } else if (on_ha_remote) {
+                        ha_mqtt_publish_remote_event("remote_click_1");
+                        toast_msg = "REMOTE 1X";
+                        wake_render = true;
+                    } else if (cycled_screen) {
                         wake_render = true;
                         wake_api = true;
                     } else {
                         play_manual_song(0);
                     }
                 } else if (ev.type == CS_INPUT_BTN_DOUBLE) {
-                    play_manual_song(1);
+                    bool on_ha_remote = false;
+                    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        char cur_base[32] = {0};
+                        active_base_app_locked(cur_base, sizeof(cur_base));
+                        on_ha_remote = (strcmp(cur_base, "ha_remote") == 0);
+                        xSemaphoreGive(s_state_mutex);
+                    }
+                    if (on_ha_remote) {
+                        ha_mqtt_publish_remote_event("remote_click_2");
+                        toast_msg = "REMOTE 2X";
+                        wake_render = true;
+                    } else {
+                        play_manual_song(1);
+                    }
                 } else if (ev.type == CS_INPUT_BTN_TRIPLE) {
-                    play_manual_song(2);
+                    bool on_ha_remote = false;
+                    if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        char cur_base[32] = {0};
+                        active_base_app_locked(cur_base, sizeof(cur_base));
+                        on_ha_remote = (strcmp(cur_base, "ha_remote") == 0);
+                        xSemaphoreGive(s_state_mutex);
+                    }
+                    if (on_ha_remote) {
+                        ha_mqtt_publish_remote_event("remote_click_3");
+                        toast_msg = "REMOTE 3X";
+                        wake_render = true;
+                    } else {
+                        play_manual_song(2);
+                    }
                 }
             }
 
@@ -3084,8 +3702,7 @@ static void api_task(void *arg)
 {
     (void)arg;
     bool sntp_started = false;
-    bool boot_tone_done = api_client_consume_ota_reboot_flag();
-    int64_t online_since_us = 0;
+    (void)api_client_consume_ota_reboot_flag();
     int64_t last_cfg_us = -((int64_t)CONFIG_CS_API_CONFIG_SYNC_SEC * 1000000LL);
     int64_t last_ota_us = -((int64_t)CONFIG_CS_OTA_CHECK_INTERVAL_SEC * 1000000LL);
     uint32_t fail_count = 0;
@@ -3101,6 +3718,8 @@ static void api_task(void *arg)
                 xTaskNotifyGive(s_render_task);
             }
             maybe_play_hourly_chime(&last_chime_hour);
+        ha_mqtt_apply_settings();
+        publish_ha_state_now();
             continue;
         }
 
@@ -3111,7 +3730,6 @@ static void api_task(void *arg)
             sntp_time_set_timezone(local.timezone);
             sntp_time_init();
             sntp_started = true;
-            online_since_us = esp_timer_get_time();
             char ip[32];
             wifi_manager_get_ip_str(ip, sizeof(ip));
             ESP_LOGI(TAG, "Online! Open local config at http://%s/ or http://%s.local/",
@@ -3119,23 +3737,6 @@ static void api_task(void *arg)
         }
 
         int64_t now_us = esp_timer_get_time();
-
-#if CONFIG_CS_ENABLE_DFPLAYER
-        if (!boot_tone_done &&
-            (sntp_time_is_synced() || (online_since_us > 0 && (now_us - online_since_us) >= 15000000LL))) {
-            boot_tone_done = true;
-            cs_local_settings_t local;
-            settings_store_get(&local);
-            if (local.boot_tone && local.df_volume > 0 && !is_quiet_now()) {
-                dfplayer_set_volume(local.df_volume);
-                vTaskDelay(pdMS_TO_TICKS(30));
-                dfplayer_play_folder_track(3, 2);
-            }
-        }
-#else
-        (void)boot_tone_done;
-        (void)online_since_us;
-#endif
 
         cs_local_settings_t local;
         settings_store_get(&local);
@@ -3178,8 +3779,7 @@ static void api_task(void *arg)
         }
 
         if (s_force_ota_check ||
-            (local.ota_enabled &&
-             now_us - last_ota_us >= (int64_t)CONFIG_CS_OTA_CHECK_INTERVAL_SEC * 1000000LL)) {
+            (now_us - last_ota_us >= (int64_t)CONFIG_CS_OTA_CHECK_INTERVAL_SEC * 1000000LL)) {
             s_force_ota_check = false;
             last_ota_us = now_us;
             if (xSemaphoreTake(s_state_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -3372,7 +3972,13 @@ static void api_task(void *arg)
         bool fetched_ok = false;
         bool need_render_wake = false;
 
-        if (!resp) {
+        if (strcmp(app_override, "ha_remote") == 0) {
+            /* Smart Remote renders 100% locally on ESP32 — zero cloud fetch needed */
+            free(resp);
+            resp = NULL;
+            fetched_ok = true;
+            wait_sec = base_poll;
+        } else if (!resp) {
             ESP_LOGE(TAG, "Out of memory allocating cs_frame_response_t");
             wait_sec = 5;
         } else if (api_client_fetch_frame_ex(app_override[0] ? app_override : NULL,
@@ -3382,6 +3988,10 @@ static void api_task(void *arg)
                                              cached_etag[0] ? cached_etag : NULL,
                                              resp) == ESP_OK) {
             fetched_ok = true;
+            if (api_client_consume_force_ota_flag()) {
+                s_force_ota_check = true;
+                ESP_LOGI(TAG, "Server requested immediate OTA check (X-Force-Ota)");
+            }
             wait_anchor_us = esp_timer_get_time();
             fail_count = 0;
             hub75_set_status_indicator(HUB75_STATUS_NONE);
@@ -3584,6 +4194,8 @@ static void api_task(void *arg)
         }
 
         maybe_play_hourly_chime(&last_chime_hour);
+        ha_mqtt_apply_settings();
+        publish_ha_state_now();
 
         uint32_t sleep_ms = wait_sec * 1000U;
         if (fetched_ok) {
@@ -3669,6 +4281,19 @@ void app_main(void)
 
     ESP_ERROR_CHECK(wifi_manager_init());
 
+    const ha_mqtt_callbacks_t ha_cbs = {
+        .on_display_power = ha_on_display_power,
+        .on_brightness = ha_on_brightness,
+        .on_select_screen = ha_on_select_screen,
+        .on_volume = ha_on_volume,
+        .on_quiet_mode = ha_on_quiet_mode,
+        .on_notify_text = ha_on_notify_text,
+        .on_button = ha_on_button,
+        .on_trigger_alarm = ha_on_trigger_alarm,
+        .on_quick_alarm = ha_on_quick_alarm,
+    };
+    ha_mqtt_init(&ha_cbs);
+
     const web_portal_hooks_t portal_hooks = {
         .get_display_status = portal_get_status,
         .get_ota_status = portal_get_ota_status,
@@ -3685,10 +4310,11 @@ void app_main(void)
         .on_request_refresh = portal_on_request_refresh,
         .on_request_ota = portal_on_request_ota,
         .on_audio_action = portal_on_audio_action,
-        .is_admin_unlocked = portal_is_admin_unlocked,
+        .verify_admin_session = portal_verify_admin_session,
         .is_admin_pin_active = portal_is_admin_pin_active,
         .on_request_admin_pin = portal_on_request_admin_pin,
         .on_verify_admin_pin = portal_on_verify_admin_pin,
+        .on_claim_admin_session = portal_on_claim_admin_session,
     };
     if (web_portal_start(&portal_hooks) != ESP_OK) {
         ESP_LOGW(TAG, "Local web portal failed to start");

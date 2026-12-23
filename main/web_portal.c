@@ -17,6 +17,7 @@
 
 #include "api_client.h"
 #include "gfx_font.h"
+#include "ha_mqtt.h"
 #include "hub75_driver.h"
 #include "json_min.h"
 #include "peripherals.h"
@@ -139,6 +140,117 @@ static size_t append_json_fmt(char *dst, size_t cap, size_t pos, const char *fmt
     }
     size_t next = pos + (size_t)n;
     return (next < cap) ? next : (cap - 1U);
+}
+
+static bool is_allowed_local_host(const char *host_hdr)
+{
+    if (!host_hdr || !host_hdr[0]) {
+        return false;
+    }
+    char host[96];
+    size_t i = 0;
+    while (host_hdr[i] && host_hdr[i] != ':' && host_hdr[i] != '/' && i + 1U < sizeof(host)) {
+        host[i] = host_hdr[i];
+        i++;
+    }
+    host[i] = '\0';
+    if (!host[0]) {
+        return false;
+    }
+    if (strcmp(host, "192.168.4.1") == 0 ||
+        strcasecmp(host, "localhost") == 0 ||
+        strcmp(host, "127.0.0.1") == 0) {
+        return true;
+    }
+    char sta_ip[16] = {0};
+    wifi_manager_get_ip_str(sta_ip, sizeof(sta_ip));
+    if (sta_ip[0] && strcmp(sta_ip, "0.0.0.0") != 0 && strcmp(host, sta_ip) == 0) {
+        return true;
+    }
+    const char *dev_id = wifi_manager_get_device_id();
+    if (dev_id && dev_id[0]) {
+        char mdns_host[64];
+        snprintf(mdns_host, sizeof(mdns_host), "%s.local", dev_id);
+        if (strcasecmp(host, mdns_host) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t validate_local_request_security(httpd_req_t *req, bool is_post)
+{
+    char host[128] = {0};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK ||
+        !is_allowed_local_host(host)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        httpd_resp_sendstr(req, "{\"error\":\"invalid_host\"}");
+        return ESP_FAIL;
+    }
+    if (is_post) {
+        char origin[160] = {0};
+        if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK && origin[0]) {
+            const char *p = origin;
+            if (strncmp(p, "http://", 7) == 0) {
+                p += 7;
+            } else if (strncmp(p, "https://", 8) == 0) {
+                p += 8;
+            }
+            if (!is_allowed_local_host(p)) {
+                httpd_resp_set_status(req, "403 Forbidden");
+                httpd_resp_set_type(req, "application/json");
+                httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+                httpd_resp_sendstr(req, "{\"error\":\"invalid_origin\"}");
+                return ESP_FAIL;
+            }
+        }
+        if (req->content_len > 0) {
+            char ctype[64] = {0};
+            if (httpd_req_get_hdr_value_str(req, "Content-Type", ctype, sizeof(ctype)) != ESP_OK ||
+                strncasecmp(ctype, "application/json", 16) != 0) {
+                httpd_resp_set_status(req, "415 Unsupported Media Type");
+                httpd_resp_set_type(req, "application/json");
+                httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+                httpd_resp_sendstr(req, "{\"error\":\"json_required\"}");
+                return ESP_FAIL;
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+static bool is_admin_request_authorized(httpd_req_t *req)
+{
+    if (!s_hooks.verify_admin_session) {
+        return false;
+    }
+    char tok[40] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-Admin-Session", tok, sizeof(tok)) != ESP_OK) {
+        return false;
+    }
+    return s_hooks.verify_admin_session(tok);
+}
+
+static bool is_https_url_or_dev_allowed(const char *url)
+{
+    if (!url || !url[0]) {
+        return false;
+    }
+#if CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP
+    return (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0);
+#else
+    return (strncmp(url, "https://", 8) == 0);
+#endif
+}
+
+static esp_err_t send_admin_pin_required(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "403 Forbidden");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, "{\"error\":\"admin_pin_required\"}");
 }
 
 static size_t append_json_str(char *dst, size_t cap, size_t pos, const char *s)
@@ -272,6 +384,9 @@ static esp_err_t handle_captive_404(httpd_req_t *req, httpd_err_code_t err)
 
 static esp_err_t handle_get_status(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, false) != ESP_OK) {
+        return ESP_FAIL;
+    }
     cs_local_settings_t cfg;
     settings_store_get(&cfg);
 
@@ -395,7 +510,7 @@ static esp_err_t handle_get_status(httpd_req_t *req)
     pos = append_json_str(out, cap, pos, api_st.detail);
     pos = append_json_fmt(out, cap, pos, "}");
 
-    bool admin_unlocked = (s_hooks.is_admin_unlocked && s_hooks.is_admin_unlocked());
+    bool admin_unlocked = is_admin_request_authorized(req);
     bool admin_pin_active = (s_hooks.is_admin_pin_active && s_hooks.is_admin_pin_active());
     pos = append_json_fmt(out, cap, pos,
                           ",\"has_device_token\":%s,\"admin_unlocked\":%s,\"admin_pin_active\":%s",
@@ -427,7 +542,8 @@ static esp_err_t handle_get_status(httpd_req_t *req)
                           "\"rotary_idle_sec\":%u,\"poll_interval_sec\":%u,\"ota_enabled\":%s,"
                           "\"fight_folder\":%u,\"fight_track\":%u,"
                           "\"victory_folder\":%u,\"victory_track\":%u,"
-                          "\"third_folder\":%u,\"third_track\":%u}}",
+                          "\"third_folder\":%u,\"third_track\":%u,"
+                          "\"mqtt_enabled\":%s,\"mqtt_connected\":%s,\"mqtt_port\":%u,\"mqtt_has_pass\":%s,\"mqtt_host\":",
                           cfg.brightness_override,
                           (unsigned)cfg.brightness_min,
                           (unsigned)cfg.brightness_max,
@@ -443,7 +559,24 @@ static esp_err_t handle_get_status(httpd_req_t *req)
                           (unsigned)cfg.victory_folder,
                           (unsigned)cfg.victory_track,
                           (unsigned)cfg.third_folder,
-                          (unsigned)cfg.third_track);
+                          (unsigned)cfg.third_track,
+                          cfg.mqtt_enabled ? "true" : "false",
+                          ha_mqtt_is_connected() ? "true" : "false",
+                          (unsigned)(cfg.mqtt_port ? cfg.mqtt_port : 1883U),
+                          cfg.mqtt_pass[0] ? "true" : "false");
+    pos = append_json_str(out, cap, pos, cfg.mqtt_host);
+    pos = append_json_fmt(out, cap, pos, ",\"mqtt_user\":");
+    pos = append_json_str(out, cap, pos, cfg.mqtt_user);
+    pos = append_json_fmt(out, cap, pos, ",\"ha_remote_enabled\":%s,\"ha_remote_lbl1\":",
+                          cfg.ha_remote_enabled ? "true" : "false");
+    pos = append_json_str(out, cap, pos, cfg.ha_remote_lbl1);
+    pos = append_json_fmt(out, cap, pos, ",\"ha_remote_lbl2\":");
+    pos = append_json_str(out, cap, pos, cfg.ha_remote_lbl2);
+    pos = append_json_fmt(out, cap, pos, ",\"ha_remote_lbl3\":");
+    pos = append_json_str(out, cap, pos, cfg.ha_remote_lbl3);
+    pos = append_json_fmt(out, cap, pos, ",\"ha_remote_lbl4\":");
+    pos = append_json_str(out, cap, pos, cfg.ha_remote_lbl4);
+    pos = append_json_fmt(out, cap, pos, "}}");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -459,6 +592,9 @@ static bool req_wants_fresh(httpd_req_t *req);
 
 static esp_err_t handle_get_scan(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, false) != ESP_OK) {
+        return ESP_FAIL;
+    }
     bool force_fresh = req_wants_fresh(req);
     int64_t now_us = esp_timer_get_time();
     if (!force_fresh && s_scan_cache_json && (now_us - s_scan_cache_at_us) < 15000000LL) {
@@ -516,6 +652,12 @@ static esp_err_t handle_get_scan(httpd_req_t *req)
 
 static esp_err_t handle_post_setup(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    if (!wifi_manager_is_unprovisioned_ap() && !is_admin_request_authorized(req)) {
+        return send_admin_pin_required(req);
+    }
     char *body = NULL;
     size_t body_len = 0;
     esp_err_t err = read_req_body(req, 2048, &body, &body_len);
@@ -558,6 +700,13 @@ static esp_err_t handle_post_setup(httpd_req_t *req)
     if (cfg.api_base_url[0] == '\0') {
         snprintf(cfg.api_base_url, sizeof(cfg.api_base_url), "%s", CONFIG_CS_API_BASE_URL);
     }
+    if (!is_https_url_or_dev_allowed(cfg.api_base_url)) {
+        free(body);
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_sendstr(req, "{\"error\":\"https_required\"}");
+    }
     cfg.cloud_sync_pending = true;
     free(body);
 
@@ -598,6 +747,9 @@ static char *dup_json_span(json_span_t root, const char *key, char expected_open
 
 static esp_err_t handle_post_settings(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
     char *body = NULL;
     size_t body_len = 0;
     esp_err_t err = read_req_body(req, 16384, &body, &body_len);
@@ -605,6 +757,9 @@ static esp_err_t handle_post_settings(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid settings payload");
         return err;
     }
+
+    bool unprov_ap = wifi_manager_is_unprovisioned_ap();
+    bool admin_ok = is_admin_request_authorized(req);
 
     json_span_t root = json_root(body, body_len);
     json_span_t fv;
@@ -626,14 +781,18 @@ static esp_err_t handle_post_settings(httpd_req_t *req)
         if (req_url[0] == '\0') {
             snprintf(req_url, sizeof(req_url), "%s", CONFIG_CS_API_BASE_URL);
         }
-        if (strcmp(req_url, cfg.api_base_url) != 0 &&
-            !(wifi_manager_is_ap_mode() && !wifi_manager_is_connected()) &&
-            !(s_hooks.is_admin_unlocked && s_hooks.is_admin_unlocked())) {
-            free(body);
-            httpd_resp_set_status(req, "403 Forbidden");
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-            return httpd_resp_sendstr(req, "{\"error\":\"admin_pin_required\"}");
+        if (strcmp(req_url, cfg.api_base_url) != 0) {
+            if (!unprov_ap && !admin_ok) {
+                free(body);
+                return send_admin_pin_required(req);
+            }
+            if (!is_https_url_or_dev_allowed(req_url)) {
+                free(body);
+                httpd_resp_set_status(req, "400 Bad Request");
+                httpd_resp_set_type(req, "application/json");
+                httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+                return httpd_resp_sendstr(req, "{\"error\":\"https_required\"}");
+            }
         }
         snprintf(cfg.api_base_url, sizeof(cfg.api_base_url), "%s", req_url);
     }
@@ -641,7 +800,13 @@ static esp_err_t handle_post_settings(httpd_req_t *req)
         json_as_str(fv, cfg.timezone, sizeof(cfg.timezone));
     }
     if (json_obj_get(root, "ntp_server", &fv)) {
-        json_as_str(fv, cfg.ntp_server, sizeof(cfg.ntp_server));
+        char req_ntp[sizeof(cfg.ntp_server)] = {0};
+        json_as_str(fv, req_ntp, sizeof(req_ntp));
+        if (strcmp(req_ntp, cfg.ntp_server) != 0 && !unprov_ap && !admin_ok) {
+            free(body);
+            return send_admin_pin_required(req);
+        }
+        snprintf(cfg.ntp_server, sizeof(cfg.ntp_server), "%s", req_ntp);
     }
     if (json_obj_get(root, "quiet_enabled", &fv)) {
         json_as_bool(fv, &cfg.quiet_enabled);
@@ -683,9 +848,7 @@ static esp_err_t handle_post_settings(httpd_req_t *req)
     if (json_obj_get(root, "poll_interval_sec", &fv) && json_as_int(fv, &iv) && iv >= 1 && iv <= 3600) {
         cfg.poll_interval_sec = (uint16_t)iv;
     }
-    if (json_obj_get(root, "ota_enabled", &fv)) {
-        json_as_bool(fv, &cfg.ota_enabled);
-    }
+    cfg.ota_enabled = true; /* OTA is always enabled */
     if (json_obj_get(root, "fight_folder", &fv) && json_as_int(fv, &iv) && iv >= 0 && iv <= 99) {
         cfg.fight_folder = (uint8_t)iv;
     }
@@ -703,6 +866,64 @@ static esp_err_t handle_post_settings(httpd_req_t *req)
     }
     if (json_obj_get(root, "third_track", &fv) && json_as_int(fv, &iv) && iv >= 1 && iv <= 2999) {
         cfg.third_track = (uint16_t)iv;
+    }
+    if (json_obj_get(root, "mqtt_enabled", &fv)) {
+        json_as_bool(fv, &cfg.mqtt_enabled);
+    }
+    char new_mqtt_host[sizeof(cfg.mqtt_host)];
+    snprintf(new_mqtt_host, sizeof(new_mqtt_host), "%s", cfg.mqtt_host);
+    uint16_t new_mqtt_port = cfg.mqtt_port;
+    bool mqtt_host_present = false;
+    bool mqtt_port_present = false;
+    if (json_obj_get(root, "mqtt_host", &fv)) {
+        json_as_str(fv, new_mqtt_host, sizeof(new_mqtt_host));
+        mqtt_host_present = true;
+    }
+    if (json_obj_get(root, "mqtt_port", &fv) && json_as_int(fv, &iv) && iv >= 1 && iv <= 65535) {
+        new_mqtt_port = (uint16_t)iv;
+        mqtt_port_present = true;
+    }
+    bool mqtt_endpoint_changed =
+        (mqtt_host_present && strcmp(new_mqtt_host, cfg.mqtt_host) != 0) ||
+        (mqtt_port_present && new_mqtt_port != cfg.mqtt_port);
+    if (mqtt_endpoint_changed && !unprov_ap && !admin_ok) {
+        free(body);
+        return send_admin_pin_required(req);
+    }
+    if (mqtt_host_present) {
+        snprintf(cfg.mqtt_host, sizeof(cfg.mqtt_host), "%s", new_mqtt_host);
+    }
+    if (mqtt_port_present) {
+        cfg.mqtt_port = new_mqtt_port;
+    }
+    if (json_obj_get(root, "mqtt_user", &fv)) {
+        json_as_str(fv, cfg.mqtt_user, sizeof(cfg.mqtt_user));
+    }
+    bool mqtt_new_pass = false;
+    if (json_obj_get(root, "mqtt_pass", &fv)) {
+        char mp[64] = "";
+        if (json_as_str(fv, mp, sizeof(mp)) && mp[0] != '\0') {
+            snprintf(cfg.mqtt_pass, sizeof(cfg.mqtt_pass), "%s", mp);
+            mqtt_new_pass = true;
+        }
+    }
+    if (mqtt_endpoint_changed && !mqtt_new_pass) {
+        cfg.mqtt_pass[0] = '\0';
+    }
+    if (json_obj_get(root, "ha_remote_enabled", &fv)) {
+        json_as_bool(fv, &cfg.ha_remote_enabled);
+    }
+    if (json_obj_get(root, "ha_remote_lbl1", &fv)) {
+        json_as_str(fv, cfg.ha_remote_lbl1, sizeof(cfg.ha_remote_lbl1));
+    }
+    if (json_obj_get(root, "ha_remote_lbl2", &fv)) {
+        json_as_str(fv, cfg.ha_remote_lbl2, sizeof(cfg.ha_remote_lbl2));
+    }
+    if (json_obj_get(root, "ha_remote_lbl3", &fv)) {
+        json_as_str(fv, cfg.ha_remote_lbl3, sizeof(cfg.ha_remote_lbl3));
+    }
+    if (json_obj_get(root, "ha_remote_lbl4", &fv)) {
+        json_as_str(fv, cfg.ha_remote_lbl4, sizeof(cfg.ha_remote_lbl4));
     }
 
     char pinned_app[64] = "";
@@ -821,6 +1042,9 @@ static bool req_wants_fresh(httpd_req_t *req)
 
 static esp_err_t handle_get_apps(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, false) != ESP_OK) {
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     bool force_fresh = req_wants_fresh(req);
@@ -845,6 +1069,9 @@ static esp_err_t handle_get_apps(httpd_req_t *req)
 
 static esp_err_t handle_get_cloud_config(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, false) != ESP_OK) {
+        return ESP_FAIL;
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     bool force_fresh = req_wants_fresh(req);
@@ -875,6 +1102,9 @@ static void render_redacted_pin_preview(uint8_t *fb)
 
 static esp_err_t handle_get_frame(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, false) != ESP_OK) {
+        return ESP_FAIL;
+    }
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     uint8_t *fb = malloc(CS_FRAME_RGB888_BYTES);
     if (!fb) {
@@ -904,6 +1134,9 @@ static esp_err_t handle_get_frame(httpd_req_t *req)
 
 static esp_err_t handle_post_action(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
     char *body = NULL;
     size_t body_len = 0;
     esp_err_t err = read_req_body(req, 256, &body, &body_len);
@@ -1020,22 +1253,14 @@ static esp_err_t handle_post_action(httpd_req_t *req)
     } else if (strcmp(action, "reboot") == 0) {
         schedule_deferred(DEFER_REBOOT, 400);
     } else if (strcmp(action, "reset_wifi") == 0) {
-        if (!(wifi_manager_is_ap_mode() && !wifi_manager_is_connected()) &&
-            !(s_hooks.is_admin_unlocked && s_hooks.is_admin_unlocked())) {
-            httpd_resp_set_status(req, "403 Forbidden");
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-            return httpd_resp_sendstr(req, "{\"error\":\"admin_pin_required\"}");
+        if (!wifi_manager_is_unprovisioned_ap() && !is_admin_request_authorized(req)) {
+            return send_admin_pin_required(req);
         }
         settings_store_clear_wifi();
         schedule_deferred(DEFER_ENTER_SETUP, 400);
     } else if (strcmp(action, "factory_reset") == 0) {
-        if (!(wifi_manager_is_ap_mode() && !wifi_manager_is_connected()) &&
-            !(s_hooks.is_admin_unlocked && s_hooks.is_admin_unlocked())) {
-            httpd_resp_set_status(req, "403 Forbidden");
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-            return httpd_resp_sendstr(req, "{\"error\":\"admin_pin_required\"}");
+        if (!wifi_manager_is_unprovisioned_ap() && !is_admin_request_authorized(req)) {
+            return send_admin_pin_required(req);
         }
         schedule_deferred(DEFER_FACTORY_RESET, 400);
     } else {
@@ -1051,6 +1276,9 @@ static esp_err_t handle_post_action(httpd_req_t *req)
 
 static esp_err_t handle_post_test_server(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
     char test_url[192] = {0};
     if (req->content_len > 0) {
         char *body = NULL;
@@ -1062,6 +1290,17 @@ static esp_err_t handle_post_test_server(httpd_req_t *req)
                 json_as_str(fv, test_url, sizeof(test_url));
             }
             free(body);
+        }
+    }
+    trim_url(test_url);
+    if (test_url[0]) {
+        char saved_url[192] = {0};
+        settings_store_get_api_base_url(saved_url, sizeof(saved_url));
+        trim_url(saved_url);
+        if (strcmp(test_url, saved_url) != 0 &&
+            !wifi_manager_is_unprovisioned_ap() &&
+            !is_admin_request_authorized(req)) {
+            return send_admin_pin_required(req);
         }
     }
 
@@ -1137,16 +1376,32 @@ static esp_err_t handle_post_test_server(httpd_req_t *req)
 
 static esp_err_t handle_post_admin_pin_request(httpd_req_t *req)
 {
-    if (s_hooks.on_request_admin_pin) {
-        s_hooks.on_request_admin_pin();
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
     }
+    char challenge[24] = {0};
+    uint32_t retry_after = 0;
+    bool ok = (s_hooks.on_request_admin_pin &&
+               s_hooks.on_request_admin_pin(challenge, sizeof(challenge), &retry_after));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, "{\"ok\":true,\"ttl_sec\":60}");
+    if (!ok) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"rate_limited\",\"retry_after_sec\":%lu}",
+                 (unsigned long)(retry_after ? retry_after : 60U));
+        httpd_resp_set_status(req, "429 Too Many Requests");
+        return httpd_resp_sendstr(req, resp);
+    }
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"ttl_sec\":60,\"challenge\":\"%s\"}", challenge);
+    return httpd_resp_sendstr(req, resp);
 }
 
 static esp_err_t handle_post_admin_pin_verify(httpd_req_t *req)
 {
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
     char *body = NULL;
     size_t body_len = 0;
     esp_err_t err = read_req_body(req, 256, &body, &body_len);
@@ -1162,14 +1417,61 @@ static esp_err_t handle_post_admin_pin_verify(httpd_req_t *req)
     }
     free(body);
 
-    bool ok = (s_hooks.on_verify_admin_pin && s_hooks.on_verify_admin_pin(pin));
+    char token[40] = {0};
+    uint32_t retry_after = 0;
+    int rc = s_hooks.on_verify_admin_pin
+                 ? s_hooks.on_verify_admin_pin(pin, token, sizeof(token), &retry_after)
+                 : 0;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    if (!ok) {
+    if (rc < 0) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"rate_limited\",\"retry_after_sec\":%lu}",
+                 (unsigned long)(retry_after ? retry_after : 60U));
+        httpd_resp_set_status(req, "429 Too Many Requests");
+        return httpd_resp_sendstr(req, resp);
+    }
+    if (rc == 0 || !token[0]) {
         httpd_resp_set_status(req, "403 Forbidden");
         return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_pin\"}");
     }
-    return httpd_resp_sendstr(req, "{\"ok\":true,\"unlocked_sec\":300}");
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"unlocked_sec\":300,\"token\":\"%s\"}", token);
+    return httpd_resp_sendstr(req, resp);
+}
+
+static esp_err_t handle_post_admin_pin_claim(httpd_req_t *req)
+{
+    if (validate_local_request_security(req, true) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    char *body = NULL;
+    size_t body_len = 0;
+    esp_err_t err = read_req_body(req, 256, &body, &body_len);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return err;
+    }
+    char challenge[24] = {0};
+    json_span_t root = json_root(body, body_len);
+    json_span_t fv;
+    if (json_obj_get(root, "challenge", &fv)) {
+        json_as_str(fv, challenge, sizeof(challenge));
+    }
+    free(body);
+
+    char token[40] = {0};
+    bool ok = (s_hooks.on_claim_admin_session &&
+               s_hooks.on_claim_admin_session(challenge, token, sizeof(token)) &&
+               token[0] != '\0');
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!ok) {
+        return httpd_resp_sendstr(req, "{\"ok\":false}");
+    }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"unlocked_sec\":300,\"token\":\"%s\"}", token);
+    return httpd_resp_sendstr(req, resp);
 }
 
 esp_err_t web_portal_start(const web_portal_hooks_t *hooks)
@@ -1209,6 +1511,7 @@ esp_err_t web_portal_start(const web_portal_hooks_t *hooks)
         { .uri = "/api/local/test-server",  .method = HTTP_POST, .handler = handle_post_test_server },
         { .uri = "/api/local/admin-pin/request", .method = HTTP_POST, .handler = handle_post_admin_pin_request },
         { .uri = "/api/local/admin-pin/verify",  .method = HTTP_POST, .handler = handle_post_admin_pin_verify },
+        { .uri = "/api/local/admin-pin/claim",   .method = HTTP_POST, .handler = handle_post_admin_pin_claim },
     };
 
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

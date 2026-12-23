@@ -38,6 +38,12 @@ bool wifi_manager_is_connected(void);
 bool wifi_manager_is_ap_mode(void);
 
 /**
+ * Return true if the device is in SoftAP mode without provisioned STA credentials
+ * and not currently connected to a STA network.
+ */
+bool wifi_manager_is_unprovisioned_ap(void);
+
+/**
  * Switch to (or stay in) Captive Portal AP+STA setup mode with DNS redirect.
  */
 esp_err_t wifi_manager_enter_setup_mode(void);

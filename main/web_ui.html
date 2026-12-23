@@ -1995,11 +1995,60 @@
             </div>
 
             <div class="field">
-              <div class="check-row">
-                <input type="checkbox" id="cfg-ota-en" name="ota_enabled">
-                <label for="cfg-ota-en">Allow Automatic OTA Firmware Updates</label>
-              </div>
               <p class="hint" id="fw-version-hint">Firmware status loading...</p>
+            </div>
+          </fieldset>
+
+          <fieldset class="card">
+            <legend>Home Assistant (MQTT Auto-Discovery)</legend>
+            <div class="field">
+              <div class="check-row">
+                <input type="checkbox" id="cfg-mqtt-en" name="mqtt_enabled">
+                <label for="cfg-mqtt-en">Enable Home Assistant MQTT Integration</label>
+              </div>
+              <p class="hint" id="mqtt-status-hint">Exposes Display light, Screen selector, Volume, Alarms, Custom Text Messages, and Smart Remote knob triggers automatically.</p>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="cfg-mqtt-host">Broker Host / IP</label>
+                <input type="text" id="cfg-mqtt-host" name="mqtt_host" maxlength="63" placeholder="homeassistant.local or 192.168.1.50" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="cfg-mqtt-port">Port</label>
+                <input type="number" id="cfg-mqtt-port" name="mqtt_port" min="1" max="65535" value="1883">
+              </div>
+              <div class="field">
+                <label for="cfg-mqtt-user">Username</label>
+                <input type="text" id="cfg-mqtt-user" name="mqtt_user" maxlength="47" placeholder="Home Assistant user" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="cfg-mqtt-pass">Password</label>
+                <input type="password" id="cfg-mqtt-pass" name="mqtt_pass" maxlength="63" placeholder="Leave blank to keep saved" autocomplete="new-password">
+              </div>
+            </div>
+            <div class="field" style="margin-top:0.65rem;">
+              <div class="check-row">
+                <input type="checkbox" id="cfg-ha-remote-en" name="ha_remote_enabled">
+                <label for="cfg-ha-remote-en">Enable Smart Remote App on Rotary Knob (1x / 2x / 3x / Hold triggers)</label>
+              </div>
+            </div>
+            <div class="grid-2" id="ha-remote-labels-grid">
+              <div class="field">
+                <label for="cfg-ha-lbl1">Remote 1x Click Label</label>
+                <input type="text" id="cfg-ha-lbl1" name="ha_remote_lbl1" maxlength="11" placeholder="LIGHTS">
+              </div>
+              <div class="field">
+                <label for="cfg-ha-lbl2">Remote 2x Click Label</label>
+                <input type="text" id="cfg-ha-lbl2" name="ha_remote_lbl2" maxlength="11" placeholder="MOVIE">
+              </div>
+              <div class="field">
+                <label for="cfg-ha-lbl3">Remote 3x Click Label</label>
+                <input type="text" id="cfg-ha-lbl3" name="ha_remote_lbl3" maxlength="11" placeholder="FAN">
+              </div>
+              <div class="field">
+                <label for="cfg-ha-lbl4">Remote Hold Label</label>
+                <input type="text" id="cfg-ha-lbl4" name="ha_remote_lbl4" maxlength="11" placeholder="BEDTIME">
+              </div>
             </div>
           </fieldset>
 
@@ -2251,13 +2300,13 @@
 
   <dialog id="admin-pin-dialog" closedby="any" aria-labelledby="pin-dialog-title">
     <h1 id="pin-dialog-title">Unlock Device Admin</h1>
-    <p class="hint">Enter the 4-digit PIN shown on your Clean Slate LED display — or press the knob on the device — to unlock for 5 minutes.</p>
+    <p class="hint">Enter the 6-digit PIN shown on your Clean Slate LED display — or press the knob on the device — to unlock for 5 minutes.</p>
     <form id="admin-pin-form" novalidate>
       <div class="field">
-        <label for="admin-pin-input">4-Digit Display PIN</label>
-        <input type="text" id="admin-pin-input" inputmode="numeric" pattern="[0-9]{4}" maxlength="4"
-               placeholder="1234" autocomplete="one-time-code" required
-               style="font-size:1.4rem;letter-spacing:0.35em;text-align:center;">
+        <label for="admin-pin-input">6-Digit Display PIN</label>
+        <input type="text" id="admin-pin-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+               placeholder="123456" autocomplete="one-time-code" required
+               style="font-size:1.4rem;letter-spacing:0.25em;text-align:center;">
         <div id="admin-pin-err" class="error-msg" style="display:none;"></div>
       </div>
       <div class="btn-bar">
@@ -2821,6 +2870,7 @@
             theme: typeof item.theme === 'string' ? item.theme.trim() : '',
             after_action: afterAction,
             after_minutes: afterMinutes,
+            ha_trigger: Boolean(item.ha_trigger),
           });
         }
         return out;
@@ -4088,6 +4138,19 @@
             repCheckWrap.append(repCb, repLbl);
             repeatRow.appendChild(repCheckWrap);
 
+            const haCheckWrap = document.createElement('div');
+            haCheckWrap.className = 'check-row';
+            haCheckWrap.style.margin = '0.25rem 0 0';
+            const haCb = document.createElement('input');
+            haCb.type = 'checkbox';
+            haCb.id = `${cid}_add_ha_trigger`;
+            haCb.checked = false;
+            const haLbl = document.createElement('label');
+            haLbl.htmlFor = haCb.id;
+            haLbl.textContent = 'Trigger Home Assistant (publish MQTT trigger on ring & dismiss)';
+            haCheckWrap.append(haCb, haLbl);
+            repeatRow.appendChild(haCheckWrap);
+
             const daysWrap = document.createElement('div');
             daysWrap.hidden = true;
 
@@ -4190,6 +4253,7 @@
               afterMinSel.value = '5';
               syncAfterUi();
               repCb.checked = false;
+              haCb.checked = false;
               dayBoxes.forEach((c) => { c.checked = false; });
               syncRepeatUi();
               addBtn.textContent = '+ Add Alarm';
@@ -4216,6 +4280,7 @@
               syncAfterUi();
               const isRep = Boolean(item.repeat && Array.isArray(item.days) && item.days.length);
               repCb.checked = isRep;
+              haCb.checked = Boolean(item.ha_trigger);
               const dSet = new Set(Array.isArray(item.days) ? item.days : []);
               dayBoxes.forEach((c) => { c.checked = isRep && dSet.has(c.value); });
               syncRepeatUi();
@@ -4364,6 +4429,7 @@
                   theme: thVal,
                   after_action: afterVal,
                   after_minutes: afterMinVal,
+                  ha_trigger: haCb.checked,
                 };
               } else {
                 entries.push({
@@ -4377,6 +4443,7 @@
                   theme: thVal,
                   after_action: afterVal,
                   after_minutes: afterMinVal,
+                  ha_trigger: haCb.checked,
                 });
               }
               resetFormToAdd();
@@ -5092,13 +5159,26 @@
       const ctrl = new AbortController();
       const timeoutId = setTimeout(() => ctrl.abort(), 40000);
       try {
-        const res = await fetch('/api/local/test-server', {
+        let res = await fetch('/api/local/test-server', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ api_base_url: targetUrl }),
           signal: ctrl.signal,
         });
-        const d = await res.json();
+        let d = await res.json().catch(() => ({}));
+        if (res.status === 403 && d.error === 'admin_pin_required') {
+          const unlocked = await promptAdminPinUnlock();
+          if (!unlocked) {
+            throw new Error('Unlock cancelled.');
+          }
+          res = await fetch('/api/local/test-server', {
+            method: 'POST',
+            headers: adminHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ api_base_url: targetUrl }),
+            signal: ctrl.signal,
+          });
+          d = await res.json().catch(() => ({}));
+        }
         if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
 
         if (d.wifi_connected) {
@@ -5235,7 +5315,23 @@
         document.getElementById('cfg-quiet-end').value = s.quiet_end || '07:00';
         document.getElementById('cfg-ntp-server').value = s.ntp_server || 'pool.ntp.org';
         document.getElementById('cfg-poll-sec').value = s.poll_interval_sec ?? 15;
-        document.getElementById('cfg-ota-en').checked = Boolean(s.ota_enabled);
+        document.getElementById('cfg-mqtt-en').checked = Boolean(s.mqtt_enabled);
+        document.getElementById('cfg-mqtt-host').value = s.mqtt_host || '';
+        document.getElementById('cfg-mqtt-port').value = s.mqtt_port ?? 1883;
+        document.getElementById('cfg-mqtt-user').value = s.mqtt_user || '';
+        document.getElementById('cfg-mqtt-pass').value = '';
+        document.getElementById('cfg-mqtt-pass').placeholder = s.mqtt_has_pass ? 'Saved (leave blank to keep)' : 'MQTT password';
+        document.getElementById('cfg-ha-remote-en').checked = Boolean(s.ha_remote_enabled);
+        document.getElementById('cfg-ha-lbl1').value = s.ha_remote_lbl1 || 'LIGHTS';
+        document.getElementById('cfg-ha-lbl2').value = s.ha_remote_lbl2 || 'MOVIE';
+        document.getElementById('cfg-ha-lbl3').value = s.ha_remote_lbl3 || 'FAN';
+        document.getElementById('cfg-ha-lbl4').value = s.ha_remote_lbl4 || 'BEDTIME';
+        const mqttHint = document.getElementById('mqtt-status-hint');
+        if (mqttHint) {
+          mqttHint.textContent = s.mqtt_enabled
+            ? (s.mqtt_connected ? 'Connected to Home Assistant MQTT broker.' : 'Enabled — waiting for MQTT broker connection...')
+            : 'Exposes Display light, Screen selector, Volume, Alarms, Custom Text Messages, and Smart Remote knob triggers automatically.';
+        }
 
         const autoB = (s.brightness_override == null || s.brightness_override < 0);
         autoBrightChk.checked = autoB;
@@ -5306,11 +5402,26 @@
           favorite_team: document.getElementById('setup-team').value.trim().toUpperCase(),
           api_base_url: document.getElementById('setup-api-url').value.trim().replace(/\/+$/, ''),
         };
-        const res = await fetch('/api/local/setup', {
+        let res = await fetch('/api/local/setup', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(body),
         });
+        if (res.status === 403) {
+          const errBody = await res.json().catch(() => ({}));
+          if (errBody.error === 'admin_pin_required') {
+            const unlocked = await promptAdminPinUnlock();
+            if (!unlocked) {
+              setBanner('Unlock cancelled — Wi-Fi setup was not changed.', 'err');
+              return;
+            }
+            res = await fetch('/api/local/setup', {
+              method: 'POST',
+              headers: adminHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify(body),
+            });
+          }
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setBanner(`Saved! Connecting to "${body.wifi_ssid}" with team ${body.favorite_team}. Rejoin your regular Wi-Fi and open this device's new IP.`, 'ok');
       } catch (err) {
@@ -5331,7 +5442,16 @@
         quiet_end: document.getElementById('cfg-quiet-end').value,
         ntp_server: document.getElementById('cfg-ntp-server').value.trim() || 'pool.ntp.org',
         poll_interval_sec: Number(document.getElementById('cfg-poll-sec').value),
-        ota_enabled: document.getElementById('cfg-ota-en').checked,
+        mqtt_enabled: document.getElementById('cfg-mqtt-en').checked,
+        mqtt_host: document.getElementById('cfg-mqtt-host').value.trim(),
+        mqtt_port: Number(document.getElementById('cfg-mqtt-port').value) || 1883,
+        mqtt_user: document.getElementById('cfg-mqtt-user').value.trim(),
+        mqtt_pass: document.getElementById('cfg-mqtt-pass').value,
+        ha_remote_enabled: document.getElementById('cfg-ha-remote-en').checked,
+        ha_remote_lbl1: document.getElementById('cfg-ha-lbl1').value.trim() || 'LIGHTS',
+        ha_remote_lbl2: document.getElementById('cfg-ha-lbl2').value.trim() || 'MOVIE',
+        ha_remote_lbl3: document.getElementById('cfg-ha-lbl3').value.trim() || 'FAN',
+        ha_remote_lbl4: document.getElementById('cfg-ha-lbl4').value.trim() || 'BEDTIME',
         brightness_override: autoBrightChk.checked ? -1 : Number(brightSlider.value),
         brightness_min: Number(brightMinSlider.value),
         brightness_max: Number(brightMaxSlider.value),
@@ -5373,7 +5493,6 @@
       if (typeof s.quiet_end === 'string') document.getElementById('cfg-quiet-end').value = s.quiet_end;
       if (typeof s.ntp_server === 'string') document.getElementById('cfg-ntp-server').value = s.ntp_server;
       if ('poll_interval_sec' in s) document.getElementById('cfg-poll-sec').value = Number(s.poll_interval_sec);
-      if ('ota_enabled' in s) document.getElementById('cfg-ota-en').checked = Boolean(s.ota_enabled);
       if ('brightness_override' in s) {
         const autoB = (s.brightness_override == null || Number(s.brightness_override) < 0);
         autoBrightChk.checked = autoB;
@@ -5458,19 +5577,19 @@
         const payload = collectSettingsPayload();
         let res = await fetch('/api/local/settings', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload),
         });
         let data = await res.json().catch(() => ({}));
         if (res.status === 403 && data.error === 'admin_pin_required') {
           const unlocked = await promptAdminPinUnlock();
           if (!unlocked) {
-            setBanner('Unlock cancelled — Server URL was not changed.', 'err');
+            setBanner('Unlock cancelled — protected settings were not changed.', 'err');
             return;
           }
           res = await fetch('/api/local/settings', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: adminHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(payload),
           });
           data = await res.json().catch(() => ({}));
@@ -5534,11 +5653,21 @@
     const pinForm = document.getElementById('admin-pin-form');
     const pinInput = document.getElementById('admin-pin-input');
     const pinErr = document.getElementById('admin-pin-err');
+    let adminSessionToken = '';
+
+    function adminHeaders(extra = {}) {
+      const h = { ...extra };
+      if (adminSessionToken) {
+        h['X-Admin-Session'] = adminSessionToken;
+      }
+      return h;
+    }
 
     function promptAdminPinUnlock() {
       return new Promise(async (resolve) => {
         let settled = false;
         let pollId = null;
+        let challenge = '';
         const finish = (ok) => {
           if (settled) return;
           settled = true;
@@ -5552,8 +5681,8 @@
         const onSubmit = async (e) => {
           e.preventDefault();
           const code = (pinInput.value || '').trim();
-          if (!/^\d{4}$/.test(code)) {
-            pinErr.textContent = 'Enter the 4-digit PIN shown on the display.';
+          if (!/^\d{6}$/.test(code)) {
+            pinErr.textContent = 'Enter the 6-digit PIN shown on the display.';
             pinErr.style.display = 'block';
             return;
           }
@@ -5563,8 +5692,13 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ pin: code }),
             });
-            if (r.ok) {
+            const d = await r.json().catch(() => ({}));
+            if (r.ok && d.token) {
+              adminSessionToken = d.token;
               finish(true);
+            } else if (r.status === 429) {
+              pinErr.textContent = `Too many attempts. Wait ${d.retry_after_sec || 60}s and try again.`;
+              pinErr.style.display = 'block';
             } else {
               pinErr.textContent = 'Incorrect or expired PIN. Try again or press the device knob.';
               pinErr.style.display = 'block';
@@ -5576,12 +5710,19 @@
           }
         };
 
-        try {
-          await fetch('/api/local/admin-pin/request', { method: 'POST' });
-        } catch (_) {}
         pinInput.value = '';
         pinErr.textContent = '';
         pinErr.style.display = 'none';
+        try {
+          const reqRes = await fetch('/api/local/admin-pin/request', { method: 'POST' });
+          const reqData = await reqRes.json().catch(() => ({}));
+          if (reqRes.status === 429) {
+            pinErr.textContent = `Locked out after failed attempts. Wait ${reqData.retry_after_sec || 60}s.`;
+            pinErr.style.display = 'block';
+          } else {
+            challenge = reqData.challenge || '';
+          }
+        } catch (_) {}
         pinForm.addEventListener('submit', onSubmit);
         pinDialog.addEventListener('close', onClose);
         document.getElementById('btn-pin-cancel').onclick = () => finish(false);
@@ -5589,11 +5730,19 @@
         pinInput.focus();
 
         pollId = setInterval(async () => {
+          if (!challenge) return;
           try {
-            const r = await fetch('/api/local/status', { cache: 'no-store' });
+            const r = await fetch('/api/local/admin-pin/claim', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ challenge }),
+            });
             if (r.ok) {
-              const st = await r.json();
-              if (st.admin_unlocked) finish(true);
+              const d = await r.json().catch(() => ({}));
+              if (d.token) {
+                adminSessionToken = d.token;
+                finish(true);
+              }
             }
           } catch (_) {}
         }, 1500);
@@ -5604,7 +5753,7 @@
       try {
         let res = await fetch('/api/local/action', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: adminHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ action, ...extra }),
         });
         if (res.status === 403) {
@@ -5617,7 +5766,7 @@
             }
             res = await fetch('/api/local/action', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: adminHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({ action, ...extra }),
             });
           }

@@ -76,6 +76,13 @@ menu "Clean Slate Display Configuration"
             depends on CS_OTA_ENABLED
             range 300 604800
             default 21600
+
+        config CS_BUILD_SECRET
+            string "Per-release build secret (for X-Firmware-Proof HMAC)"
+            default ""
+            help
+                Optional per-release shared secret uploaded alongside the OTA binary
+                to verify X-Firmware-Proof HMAC-SHA256 headers on server requests.
     endmenu
 
     menu "Local Time & NTP Settings"
@@ -189,7 +196,7 @@ menu "Clean Slate Display Configuration"
         config CS_PLAY_BOOT_TONE
             bool "Play Startup Boot Tone (/03/002.mp3) on Boot"
             depends on CS_ENABLE_DFPLAYER
-            default y
+            default n
 
         config CS_PLAY_HOURLY_CHIME
             bool "Play Hourly Chime (/03/001.mp3) Outside Quiet Hours"

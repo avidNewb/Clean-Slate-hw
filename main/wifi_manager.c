@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -170,12 +171,26 @@ static void copy_wifi_field(uint8_t *dst, size_t dst_size, const char *src)
     memcpy(dst, src, n);
 }
 
+static void generate_random_ap_password(char *out, size_t cap)
+{
+    static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    if (!out || cap < 9) {
+        return;
+    }
+    for (size_t i = 0; i < 8U; i++) {
+        out[i] = alphabet[esp_random() % (sizeof(alphabet) - 1U)];
+    }
+    out[8] = '\0';
+}
+
 static esp_err_t enable_softap(bool pinned_setup_mode)
 {
     s_ap_pinned = pinned_setup_mode;
     if (s_ap_active) {
         return ESP_OK;
     }
+
+    generate_random_ap_password(s_ap_pass, sizeof(s_ap_pass));
 
     wifi_config_t ap_cfg = {0};
     copy_wifi_field(ap_cfg.ap.ssid, sizeof(ap_cfg.ap.ssid), s_ap_ssid);
@@ -189,8 +204,7 @@ static esp_err_t enable_softap(bool pinned_setup_mode)
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg), TAG, "set AP cfg failed");
     s_ap_active = true;
     start_dns_server();
-    ESP_LOGI(TAG, "SoftAP active: SSID=\"%s\" WPA2 PW=\"%s\" (http://192.168.4.1/)",
-             s_ap_ssid, s_ap_pass);
+    ESP_LOGI(TAG, "SoftAP active: SSID=\"%s\" (WPA2 password shown on LED display)", s_ap_ssid);
     return ESP_OK;
 }
 
@@ -286,7 +300,7 @@ esp_err_t wifi_manager_init(void)
                  mac[3], mac[4], mac[5]);
     }
     snprintf(s_ap_ssid, sizeof(s_ap_ssid), "CleanSlate-%02X%02X", mac[4], mac[5]);
-    snprintf(s_ap_pass, sizeof(s_ap_pass), "CS-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    generate_random_ap_password(s_ap_pass, sizeof(s_ap_pass));
 
     if (s_sta_netif) {
         esp_netif_set_hostname(s_sta_netif, s_device_id);
@@ -508,6 +522,11 @@ bool wifi_manager_is_connected(void)
 bool wifi_manager_is_ap_mode(void)
 {
     return s_ap_active;
+}
+
+bool wifi_manager_is_unprovisioned_ap(void)
+{
+    return (s_ap_active && !s_sta_has_creds && !wifi_manager_is_connected());
 }
 
 void wifi_manager_get_ip_str(char *buf, size_t buf_len)

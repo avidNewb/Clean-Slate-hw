@@ -11,6 +11,7 @@ idf_component_register(
         "api_client.c"
         "peripherals.c"
         "dfplayer.c"
+        "ha_mqtt.c"
     INCLUDE_DIRS
         "."
     EMBED_FILES
@@ -42,6 +43,7 @@ idf_component_register(
         soc
         esp_rom
         espressif__mdns
+        mqtt
 )
 
 # Gzip web_ui.html and remote_ui.html at build time (~225 KB -> ~45 KB flash savings)

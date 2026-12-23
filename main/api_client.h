@@ -304,6 +304,11 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
  */
 bool api_client_consume_ota_reboot_flag(void);
 
+/**
+ * Return true once if the server sent X-Force-Ota: 1 on a recent /frame response.
+ */
+bool api_client_consume_force_ota_flag(void);
+
 typedef struct {
     bool attempted;
     bool ok;

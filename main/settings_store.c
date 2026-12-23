@@ -93,11 +93,7 @@ static void load_defaults(cs_local_settings_t *cfg)
     cfg->df_volume = 18;
 #endif
     cfg->df_eq = 0;
-#ifdef CONFIG_CS_PLAY_BOOT_TONE
-    cfg->boot_tone = true;
-#else
     cfg->boot_tone = false;
-#endif
 #ifdef CONFIG_CS_PLAY_HOURLY_CHIME
     cfg->hourly_chime = true;
 #else
@@ -149,6 +145,16 @@ static void load_defaults(cs_local_settings_t *cfg)
 #else
     cfg->third_track = 3;
 #endif
+    cfg->mqtt_enabled = false;
+    cfg->mqtt_host[0] = '\0';
+    cfg->mqtt_port = 1883;
+    cfg->mqtt_user[0] = '\0';
+    cfg->mqtt_pass[0] = '\0';
+    cfg->ha_remote_enabled = false;
+    snprintf(cfg->ha_remote_lbl1, sizeof(cfg->ha_remote_lbl1), "LIGHTS");
+    snprintf(cfg->ha_remote_lbl2, sizeof(cfg->ha_remote_lbl2), "MOVIE");
+    snprintf(cfg->ha_remote_lbl3, sizeof(cfg->ha_remote_lbl3), "FAN");
+    snprintf(cfg->ha_remote_lbl4, sizeof(cfg->ha_remote_lbl4), "BEDTIME");
     cfg->cloud_sync_pending = false;
 }
 
@@ -185,6 +191,13 @@ esp_err_t settings_store_init(void)
         nvs_read_str_opt(h, "q_end", tmp.quiet_end, sizeof(tmp.quiet_end));
         nvs_read_str_opt(h, "pin_app", tmp.pinned_app, sizeof(tmp.pinned_app));
         nvs_read_str_opt(h, "dev_tok", tmp.device_token, sizeof(tmp.device_token));
+        nvs_read_str_opt(h, "mqtt_host", tmp.mqtt_host, sizeof(tmp.mqtt_host));
+        nvs_read_str_opt(h, "mqtt_user", tmp.mqtt_user, sizeof(tmp.mqtt_user));
+        nvs_read_str_opt(h, "mqtt_pass", tmp.mqtt_pass, sizeof(tmp.mqtt_pass));
+        nvs_read_str_opt(h, "ha_lbl1", tmp.ha_remote_lbl1, sizeof(tmp.ha_remote_lbl1));
+        nvs_read_str_opt(h, "ha_lbl2", tmp.ha_remote_lbl2, sizeof(tmp.ha_remote_lbl2));
+        nvs_read_str_opt(h, "ha_lbl3", tmp.ha_remote_lbl3, sizeof(tmp.ha_remote_lbl3));
+        nvs_read_str_opt(h, "ha_lbl4", tmp.ha_remote_lbl4, sizeof(tmp.ha_remote_lbl4));
 
         uint8_t u8 = 0;
         uint16_t u16 = 0;
@@ -222,9 +235,7 @@ esp_err_t settings_store_init(void)
         if (nvs_get_u16(h, "poll_sec", &u16) == ESP_OK && u16 >= 1 && u16 <= 3600) {
             tmp.poll_interval_sec = u16;
         }
-        if (nvs_get_u8(h, "ota_en", &u8) == ESP_OK) {
-            tmp.ota_enabled = (u8 != 0);
-        }
+        tmp.ota_enabled = true; /* Always enabled; cannot be disabled locally */
         if (nvs_get_u8(h, "fg_fld", &u8) == ESP_OK && u8 <= 99) {
             tmp.fight_folder = u8;
         }
@@ -242,6 +253,15 @@ esp_err_t settings_store_init(void)
         }
         if (nvs_get_u16(h, "th_trk", &u16) == ESP_OK && u16 >= 1 && u16 <= 2999) {
             tmp.third_track = u16;
+        }
+        if (nvs_get_u8(h, "mqtt_en", &u8) == ESP_OK) {
+            tmp.mqtt_enabled = (u8 != 0);
+        }
+        if (nvs_get_u8(h, "ha_rem_en", &u8) == ESP_OK) {
+            tmp.ha_remote_enabled = (u8 != 0);
+        }
+        if (nvs_get_u16(h, "mqtt_port", &u16) == ESP_OK && u16 >= 1U) {
+            tmp.mqtt_port = u16;
         }
         if (nvs_get_u8(h, "sync_pend", &u8) == ESP_OK) {
             tmp.cloud_sync_pending = (u8 != 0);
@@ -270,53 +290,114 @@ esp_err_t settings_store_init(void)
             char pending_delete_ids[CS_MAX_LOCAL_ALARMS][25];
         } cs_alarm_schedule_v2_t;
 
+        typedef struct {
+            bool enabled;
+            bool repeat;
+            uint8_t hour;
+            uint8_t minute;
+            uint8_t days_mask;
+            uint8_t folder;
+            uint8_t track;
+            uint8_t theme_id;
+            char id[25];
+            char label[25];
+            uint8_t post_action;
+            uint8_t post_minutes;
+        } cs_alarm_item_v3_t;
+        typedef struct {
+            bool app_enabled;
+            bool allow_during_quiet_hours;
+            bool use_24h;
+            uint8_t duration_minutes;
+            uint8_t volume;
+            uint8_t count;
+            cs_alarm_item_v3_t items[CS_MAX_LOCAL_ALARMS];
+            uint8_t pending_delete_count;
+            char pending_delete_ids[CS_MAX_LOCAL_ALARMS][25];
+        } cs_alarm_schedule_v3_t;
+
         cs_alarm_schedule_t loaded_alarms;
         memset(&loaded_alarms, 0, sizeof(loaded_alarms));
         loaded_alarms.allow_during_quiet_hours = true;
         loaded_alarms.duration_minutes = 2;
         loaded_alarms.volume = 26;
         size_t blob_len = sizeof(loaded_alarms);
-        if (nvs_get_blob(h, "alarms_v3", &loaded_alarms, &blob_len) == ESP_OK &&
+        if (nvs_get_blob(h, "alarms_v4", &loaded_alarms, &blob_len) == ESP_OK &&
             blob_len == sizeof(loaded_alarms) &&
             loaded_alarms.count <= CS_MAX_LOCAL_ALARMS &&
             loaded_alarms.pending_delete_count <= CS_MAX_LOCAL_ALARMS) {
             s_alarms = loaded_alarms;
         } else {
-            cs_alarm_schedule_v2_t v2;
-            size_t v2_len = sizeof(v2);
+            cs_alarm_schedule_v3_t v3;
+            size_t v3_len = sizeof(v3);
             memset(&s_alarms, 0, sizeof(s_alarms));
             s_alarms.allow_during_quiet_hours = true;
             s_alarms.duration_minutes = 2;
             s_alarms.volume = 26;
-            if (nvs_get_blob(h, "alarms_v2", &v2, &v2_len) == ESP_OK &&
-                v2_len == sizeof(v2) &&
-                v2.count <= CS_MAX_LOCAL_ALARMS &&
-                v2.pending_delete_count <= CS_MAX_LOCAL_ALARMS) {
-                s_alarms.app_enabled = v2.app_enabled;
-                s_alarms.allow_during_quiet_hours = v2.allow_during_quiet_hours;
-                s_alarms.use_24h = v2.use_24h;
-                s_alarms.duration_minutes = v2.duration_minutes;
-                s_alarms.volume = v2.volume;
-                s_alarms.count = v2.count;
-                for (uint8_t i = 0; i < v2.count; i++) {
-                    s_alarms.items[i].enabled = v2.items[i].enabled;
-                    s_alarms.items[i].repeat = v2.items[i].repeat;
-                    s_alarms.items[i].hour = v2.items[i].hour;
-                    s_alarms.items[i].minute = v2.items[i].minute;
-                    s_alarms.items[i].days_mask = v2.items[i].days_mask;
-                    s_alarms.items[i].folder = v2.items[i].folder;
-                    s_alarms.items[i].track = v2.items[i].track;
-                    s_alarms.items[i].theme_id = v2.items[i].theme_id;
-                    memcpy(s_alarms.items[i].id, v2.items[i].id, sizeof(s_alarms.items[i].id));
-                    memcpy(s_alarms.items[i].label, v2.items[i].label, sizeof(s_alarms.items[i].label));
-                    s_alarms.items[i].post_action = CS_ALARM_POST_NONE;
-                    s_alarms.items[i].post_minutes = 5;
+            if (nvs_get_blob(h, "alarms_v3", &v3, &v3_len) == ESP_OK &&
+                v3_len == sizeof(v3) &&
+                v3.count <= CS_MAX_LOCAL_ALARMS &&
+                v3.pending_delete_count <= CS_MAX_LOCAL_ALARMS) {
+                s_alarms.app_enabled = v3.app_enabled;
+                s_alarms.allow_during_quiet_hours = v3.allow_during_quiet_hours;
+                s_alarms.use_24h = v3.use_24h;
+                s_alarms.duration_minutes = v3.duration_minutes;
+                s_alarms.volume = v3.volume;
+                s_alarms.count = v3.count;
+                for (uint8_t i = 0; i < v3.count; i++) {
+                    s_alarms.items[i].enabled = v3.items[i].enabled;
+                    s_alarms.items[i].repeat = v3.items[i].repeat;
+                    s_alarms.items[i].hour = v3.items[i].hour;
+                    s_alarms.items[i].minute = v3.items[i].minute;
+                    s_alarms.items[i].days_mask = v3.items[i].days_mask;
+                    s_alarms.items[i].folder = v3.items[i].folder;
+                    s_alarms.items[i].track = v3.items[i].track;
+                    s_alarms.items[i].theme_id = v3.items[i].theme_id;
+                    memcpy(s_alarms.items[i].id, v3.items[i].id, sizeof(s_alarms.items[i].id));
+                    memcpy(s_alarms.items[i].label, v3.items[i].label, sizeof(s_alarms.items[i].label));
+                    s_alarms.items[i].post_action = v3.items[i].post_action;
+                    s_alarms.items[i].post_minutes = v3.items[i].post_minutes;
+                    s_alarms.items[i].ha_trigger = false;
                 }
-                s_alarms.pending_delete_count = v2.pending_delete_count;
-                memcpy(s_alarms.pending_delete_ids, v2.pending_delete_ids,
+                s_alarms.pending_delete_count = v3.pending_delete_count;
+                memcpy(s_alarms.pending_delete_ids, v3.pending_delete_ids,
                        sizeof(s_alarms.pending_delete_ids));
-                ESP_LOGI(TAG, "Migrated %u local alarm(s) from alarms_v2 to alarms_v3",
+                ESP_LOGI(TAG, "Migrated %u local alarm(s) from alarms_v3 to alarms_v4",
                          (unsigned)s_alarms.count);
+            } else {
+                cs_alarm_schedule_v2_t v2;
+                size_t v2_len = sizeof(v2);
+                if (nvs_get_blob(h, "alarms_v2", &v2, &v2_len) == ESP_OK &&
+                    v2_len == sizeof(v2) &&
+                    v2.count <= CS_MAX_LOCAL_ALARMS &&
+                    v2.pending_delete_count <= CS_MAX_LOCAL_ALARMS) {
+                    s_alarms.app_enabled = v2.app_enabled;
+                    s_alarms.allow_during_quiet_hours = v2.allow_during_quiet_hours;
+                    s_alarms.use_24h = v2.use_24h;
+                    s_alarms.duration_minutes = v2.duration_minutes;
+                    s_alarms.volume = v2.volume;
+                    s_alarms.count = v2.count;
+                    for (uint8_t i = 0; i < v2.count; i++) {
+                        s_alarms.items[i].enabled = v2.items[i].enabled;
+                        s_alarms.items[i].repeat = v2.items[i].repeat;
+                        s_alarms.items[i].hour = v2.items[i].hour;
+                        s_alarms.items[i].minute = v2.items[i].minute;
+                        s_alarms.items[i].days_mask = v2.items[i].days_mask;
+                        s_alarms.items[i].folder = v2.items[i].folder;
+                        s_alarms.items[i].track = v2.items[i].track;
+                        s_alarms.items[i].theme_id = v2.items[i].theme_id;
+                        memcpy(s_alarms.items[i].id, v2.items[i].id, sizeof(s_alarms.items[i].id));
+                        memcpy(s_alarms.items[i].label, v2.items[i].label, sizeof(s_alarms.items[i].label));
+                        s_alarms.items[i].post_action = CS_ALARM_POST_NONE;
+                        s_alarms.items[i].post_minutes = 5;
+                        s_alarms.items[i].ha_trigger = false;
+                    }
+                    s_alarms.pending_delete_count = v2.pending_delete_count;
+                    memcpy(s_alarms.pending_delete_ids, v2.pending_delete_ids,
+                           sizeof(s_alarms.pending_delete_ids));
+                    ESP_LOGI(TAG, "Migrated %u local alarm(s) from alarms_v2 to alarms_v4",
+                             (unsigned)s_alarms.count);
+                }
             }
         }
         nvs_close(h);
@@ -436,6 +517,9 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
     } else if (clean.third_track > 2999) {
         clean.third_track = 2999;
     }
+    if (clean.mqtt_port == 0) {
+        clean.mqtt_port = 1883;
+    }
 
     bool dirty_wifi_ssid, dirty_wifi_pass, dirty_api_url, dirty_dev_name;
     bool dirty_fav_teams, dirty_timezone, dirty_ntp_srv, dirty_q_start;
@@ -444,6 +528,8 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
     bool dirty_chime_snd, dirty_rot_idle, dirty_poll_sec, dirty_ota_en;
     bool dirty_fg_fld, dirty_fg_trk, dirty_vc_fld, dirty_vc_trk;
     bool dirty_th_fld, dirty_th_trk, dirty_pin_app, dirty_dev_tok, dirty_sync_pend;
+    bool dirty_mqtt_en, dirty_mqtt_host, dirty_mqtt_port, dirty_mqtt_user, dirty_mqtt_pass;
+    bool dirty_ha_rem_en, dirty_ha_l1, dirty_ha_l2, dirty_ha_l3, dirty_ha_l4;
 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool diff_mode = s_nvs_has_baseline;
@@ -466,6 +552,7 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
     dirty_chime_snd = (!diff_mode || clean.hourly_chime != s_cfg.hourly_chime);
     dirty_rot_idle  = (!diff_mode || clean.rotary_idle_sec != s_cfg.rotary_idle_sec);
     dirty_poll_sec  = (!diff_mode || clean.poll_interval_sec != s_cfg.poll_interval_sec);
+    clean.ota_enabled = true;
     dirty_ota_en    = (!diff_mode || clean.ota_enabled != s_cfg.ota_enabled);
     dirty_fg_fld    = (!diff_mode || clean.fight_folder != s_cfg.fight_folder);
     dirty_fg_trk    = (!diff_mode || clean.fight_track != s_cfg.fight_track);
@@ -476,6 +563,16 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
     dirty_pin_app   = (!diff_mode || strcmp(clean.pinned_app, s_cfg.pinned_app) != 0);
     dirty_dev_tok   = (!diff_mode || strcmp(clean.device_token, s_cfg.device_token) != 0);
     dirty_sync_pend = (!diff_mode || clean.cloud_sync_pending != s_cfg.cloud_sync_pending);
+    dirty_mqtt_en   = (!diff_mode || clean.mqtt_enabled != s_cfg.mqtt_enabled);
+    dirty_mqtt_host = (!diff_mode || strcmp(clean.mqtt_host, s_cfg.mqtt_host) != 0);
+    dirty_mqtt_port = (!diff_mode || clean.mqtt_port != s_cfg.mqtt_port);
+    dirty_mqtt_user = (!diff_mode || strcmp(clean.mqtt_user, s_cfg.mqtt_user) != 0);
+    dirty_mqtt_pass = (!diff_mode || strcmp(clean.mqtt_pass, s_cfg.mqtt_pass) != 0);
+    dirty_ha_rem_en = (!diff_mode || clean.ha_remote_enabled != s_cfg.ha_remote_enabled);
+    dirty_ha_l1     = (!diff_mode || strcmp(clean.ha_remote_lbl1, s_cfg.ha_remote_lbl1) != 0);
+    dirty_ha_l2     = (!diff_mode || strcmp(clean.ha_remote_lbl2, s_cfg.ha_remote_lbl2) != 0);
+    dirty_ha_l3     = (!diff_mode || strcmp(clean.ha_remote_lbl3, s_cfg.ha_remote_lbl3) != 0);
+    dirty_ha_l4     = (!diff_mode || strcmp(clean.ha_remote_lbl4, s_cfg.ha_remote_lbl4) != 0);
     xSemaphoreGive(s_mutex);
 
     bool any_dirty =
@@ -485,7 +582,9 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
         dirty_bright_mx || dirty_df_vol || dirty_df_eq || dirty_boot_snd ||
         dirty_chime_snd || dirty_rot_idle || dirty_poll_sec || dirty_ota_en ||
         dirty_fg_fld || dirty_fg_trk || dirty_vc_fld || dirty_vc_trk ||
-        dirty_th_fld || dirty_th_trk || dirty_pin_app || dirty_dev_tok || dirty_sync_pend;
+        dirty_th_fld || dirty_th_trk || dirty_pin_app || dirty_dev_tok || dirty_sync_pend ||
+        dirty_mqtt_en || dirty_mqtt_host || dirty_mqtt_port || dirty_mqtt_user || dirty_mqtt_pass ||
+        dirty_ha_rem_en || dirty_ha_l1 || dirty_ha_l2 || dirty_ha_l3 || dirty_ha_l4;
 
     if (!any_dirty) {
         return ESP_OK;
@@ -524,6 +623,16 @@ esp_err_t settings_store_save(const cs_local_settings_t *in)
     if (err == ESP_OK && dirty_pin_app)   err = nvs_set_str(h, "pin_app", clean.pinned_app);
     if (err == ESP_OK && dirty_dev_tok)   err = nvs_set_str(h, "dev_tok", clean.device_token);
     if (err == ESP_OK && dirty_sync_pend) err = nvs_set_u8(h, "sync_pend", clean.cloud_sync_pending ? 1U : 0U);
+    if (err == ESP_OK && dirty_mqtt_en)   err = nvs_set_u8(h, "mqtt_en", clean.mqtt_enabled ? 1U : 0U);
+    if (err == ESP_OK && dirty_mqtt_host) err = nvs_set_str(h, "mqtt_host", clean.mqtt_host);
+    if (err == ESP_OK && dirty_mqtt_port) err = nvs_set_u16(h, "mqtt_port", clean.mqtt_port);
+    if (err == ESP_OK && dirty_mqtt_user) err = nvs_set_str(h, "mqtt_user", clean.mqtt_user);
+    if (err == ESP_OK && dirty_mqtt_pass) err = nvs_set_str(h, "mqtt_pass", clean.mqtt_pass);
+    if (err == ESP_OK && dirty_ha_rem_en) err = nvs_set_u8(h, "ha_rem_en", clean.ha_remote_enabled ? 1U : 0U);
+    if (err == ESP_OK && dirty_ha_l1)     err = nvs_set_str(h, "ha_lbl1", clean.ha_remote_lbl1);
+    if (err == ESP_OK && dirty_ha_l2)     err = nvs_set_str(h, "ha_lbl2", clean.ha_remote_lbl2);
+    if (err == ESP_OK && dirty_ha_l3)     err = nvs_set_str(h, "ha_lbl3", clean.ha_remote_lbl3);
+    if (err == ESP_OK && dirty_ha_l4)     err = nvs_set_str(h, "ha_lbl4", clean.ha_remote_lbl4);
     if (err == ESP_OK) err = nvs_commit(h);
 
     nvs_close(h);
@@ -785,6 +894,10 @@ void settings_store_parse_alarms_json(bool app_enabled,
                 }
                 it->post_minutes = (uint8_t)iv;
             }
+            bool bha = false;
+            if (json_obj_get(item_obj, "ha_trigger", &fv) && json_as_bool(fv, &bha)) {
+                it->ha_trigger = bha;
+            }
             out->count++;
         }
         return;
@@ -839,7 +952,7 @@ static esp_err_t persist_alarms_blob(const cs_alarm_schedule_t *clean)
 {
     nvs_handle_t h = 0;
     ESP_RETURN_ON_ERROR(nvs_open(NVS_NS, NVS_READWRITE, &h), TAG, "nvs_open alarms failed");
-    esp_err_t err = nvs_set_blob(h, "alarms_v3", clean, sizeof(*clean));
+    esp_err_t err = nvs_set_blob(h, "alarms_v4", clean, sizeof(*clean));
     if (err == ESP_OK) {
         err = nvs_commit(h);
     }

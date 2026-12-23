@@ -39,6 +39,16 @@ typedef struct {
     uint16_t third_track;      /* Default 3 */
     char pinned_app[64];       /* Empty = Auto schedule, else pinned app_id or app_id:screen_id */
     char device_token[72];     /* Per-device bearer token enrolled from cloud server (NVS key "dev_tok") */
+    bool mqtt_enabled;         /* Enable Home Assistant MQTT auto-discovery */
+    char mqtt_host[64];        /* MQTT broker hostname/IP (e.g. 192.168.1.50 or homeassistant.local) */
+    uint16_t mqtt_port;        /* MQTT broker port (default 1883) */
+    char mqtt_user[48];        /* MQTT username */
+    char mqtt_pass[64];        /* MQTT password */
+    bool ha_remote_enabled;    /* Enable local Smart Remote rotary app & triggers */
+    char ha_remote_lbl1[16];   /* Local Smart Remote 1x click label */
+    char ha_remote_lbl2[16];   /* Local Smart Remote 2x click label */
+    char ha_remote_lbl3[16];   /* Local Smart Remote 3x click label */
+    char ha_remote_lbl4[16];   /* Local Smart Remote Hold label */
     bool cloud_sync_pending;
 } cs_local_settings_t;
 
@@ -101,6 +111,7 @@ typedef struct {
     char label[25];      /* Short uppercase label, e.g. "WAKE UP!" */
     uint8_t post_action; /* CS_ALARM_POST_* */
     uint8_t post_minutes;/* 1..60, default 5 */
+    bool ha_trigger;     /* Publish Home Assistant MQTT trigger on ring & dismiss */
 } cs_alarm_item_t;
 
 typedef struct {

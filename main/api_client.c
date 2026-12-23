@@ -265,7 +265,11 @@ typedef struct {
     int refresh_seconds_hdr;
     bool conn_close;
     bool invalid_auth_token;
+    bool force_ota_hdr;
 } http_diag_ctx_t;
+
+static volatile bool s_server_force_ota = false;
+static char s_ota_session_token[40] = {0};
 
 static http_diag_ctx_t s_frame_diag_ctx = {0};
 static http_diag_ctx_t s_frame_final_ctx = {0};
@@ -332,21 +336,107 @@ static esp_err_t http_diag_event_handler(esp_http_client_event_t *evt)
             if (strcasecmp(evt->header_value, "invalid-token") == 0) {
                 ctx->invalid_auth_token = true;
             }
+        } else if (strcasecmp(evt->header_key, "x-force-ota") == 0) {
+            if (strcmp(evt->header_value, "1") == 0 || strcasecmp(evt->header_value, "true") == 0) {
+                ctx->force_ota_hdr = true;
+                s_server_force_ota = true;
+            }
         }
     }
     return ESP_OK;
 }
 
-static void attach_device_auth_header(esp_http_client_handle_t client)
+static void extract_url_origin(const char *url, char *out, size_t cap);
+
+static void attach_firmware_proof_header(esp_http_client_handle_t client, const char *tok)
+{
+#ifdef CONFIG_CS_BUILD_SECRET
+    const char *secret = CONFIG_CS_BUILD_SECRET;
+#else
+    const char *secret = "";
+#endif
+    if (!tok || !tok[0] || !secret || !secret[0]) {
+        esp_http_client_delete_header(client, "X-Firmware-Proof");
+        return;
+    }
+    const char *dev_id = wifi_manager_get_device_id();
+    char msg[160];
+    int msg_len = snprintf(msg, sizeof(msg), "%s:%s", (dev_id && dev_id[0]) ? dev_id : "", tok);
+    if (msg_len <= 0 || (size_t)msg_len >= sizeof(msg)) {
+        esp_http_client_delete_header(client, "X-Firmware-Proof");
+        return;
+    }
+
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    mbedtls_svc_key_id_t key_id = 0;
+    if (psa_import_key(&attr, (const uint8_t *)secret, strlen(secret), &key_id) != PSA_SUCCESS) {
+        psa_reset_key_attributes(&attr);
+        esp_http_client_delete_header(client, "X-Firmware-Proof");
+        return;
+    }
+    psa_reset_key_attributes(&attr);
+
+    uint8_t mac[32] = {0};
+    size_t mac_len = 0;
+    psa_status_t st = psa_mac_compute(key_id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                                      (const uint8_t *)msg, (size_t)msg_len,
+                                      mac, sizeof(mac), &mac_len);
+    psa_destroy_key(key_id);
+    if (st != PSA_SUCCESS || mac_len != 32U) {
+        esp_http_client_delete_header(client, "X-Firmware-Proof");
+        return;
+    }
+
+    static const char hex[] = "0123456789abcdef";
+    char hex_mac[65];
+    for (size_t i = 0; i < 32U; i++) {
+        hex_mac[i * 2U] = hex[(mac[i] >> 4) & 0x0FU];
+        hex_mac[i * 2U + 1U] = hex[mac[i] & 0x0FU];
+    }
+    hex_mac[64] = '\0';
+    esp_http_client_set_header(client, "X-Firmware-Proof", hex_mac);
+}
+
+static void attach_device_auth_header(esp_http_client_handle_t client, const char *url)
 {
     char tok[72] = {0};
     settings_store_get_device_token(tok, sizeof(tok));
-    if (tok[0]) {
+    bool send_tok = false;
+    if (tok[0] && url && url[0]) {
+#if CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP
+        bool scheme_ok = (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0);
+#else
+        bool scheme_ok = (strncmp(url, "https://", 8) == 0);
+#endif
+        if (scheme_ok) {
+            char base[192] = {0};
+            char base_origin[160] = {0};
+            char req_origin[160] = {0};
+            settings_store_get_api_base_url(base, sizeof(base));
+            extract_url_origin(base, base_origin, sizeof(base_origin));
+            extract_url_origin(url, req_origin, sizeof(req_origin));
+            if (base_origin[0] && req_origin[0] && strcasecmp(base_origin, req_origin) == 0) {
+                send_tok = true;
+            }
+        }
+    }
+    if (send_tok) {
         char auth_hdr[84];
         snprintf(auth_hdr, sizeof(auth_hdr), "Bearer %s", tok);
         esp_http_client_set_header(client, "Authorization", auth_hdr);
+        attach_firmware_proof_header(client, tok);
+        if (s_ota_session_token[0]) {
+            esp_http_client_set_header(client, "X-Ota-Session", s_ota_session_token);
+        } else {
+            esp_http_client_delete_header(client, "X-Ota-Session");
+        }
     } else {
         esp_http_client_delete_header(client, "Authorization");
+        esp_http_client_delete_header(client, "X-Firmware-Proof");
+        esp_http_client_delete_header(client, "X-Ota-Session");
     }
 }
 
@@ -430,6 +520,13 @@ static esp_err_t http_request_alloc_once(esp_http_client_method_t method,
         *stage_out = "init";
     }
 
+#if !CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP
+    if (!url || strncmp(url, "https://", 8) != 0) {
+        if (stage_out) *stage_out = "url";
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
+
     int timeout_ms = CONFIG_CS_API_HTTP_TIMEOUT_MS;
     if (timeout_ms < CS_HTTP_MIN_TIMEOUT_MS) {
         timeout_ms = CS_HTTP_MIN_TIMEOUT_MS;
@@ -455,7 +552,7 @@ static esp_err_t http_request_alloc_once(esp_http_client_method_t method,
 
     esp_http_client_set_header(client, "User-Agent", "CleanSlate-ESP32/" CONFIG_CS_FIRMWARE_VERSION);
     esp_http_client_set_header(client, "X-Firmware-Version", CONFIG_CS_FIRMWARE_VERSION);
-    attach_device_auth_header(client);
+    attach_device_auth_header(client, url);
     if (post_body && post_len > 0) {
         esp_http_client_set_header(client, "Content-Type", "application/json");
     }
@@ -696,6 +793,12 @@ static esp_err_t http_frame_get_keepalive(const char *url,
         memset(diag_out, 0, sizeof(*diag_out));
     }
 
+#if !CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP
+    if (!url || strncmp(url, "https://", 8) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
+
     SemaphoreHandle_t mux = ensure_mutex(&s_frame_http_mux);
     if (!mux) {
         return ESP_ERR_NO_MEM;
@@ -759,7 +862,7 @@ static esp_err_t http_frame_get_keepalive(const char *url,
                                    "CleanSlate-ESP32/" CONFIG_CS_FIRMWARE_VERSION);
         esp_http_client_set_header(s_frame_http_client, "X-Firmware-Version",
                                    CONFIG_CS_FIRMWARE_VERSION);
-        attach_device_auth_header(s_frame_http_client);
+        attach_device_auth_header(s_frame_http_client, url);
         if (if_none_match && if_none_match[0]) {
             esp_http_client_set_header(s_frame_http_client, "If-None-Match", if_none_match);
         } else {
@@ -2347,6 +2450,13 @@ bool api_client_consume_ota_reboot_flag(void)
     return is_ota;
 }
 
+bool api_client_consume_force_ota_flag(void)
+{
+    bool flag = s_server_force_ota;
+    s_server_force_ota = false;
+    return flag;
+}
+
 static bool verify_partition_sha256_hex(const esp_partition_t *part,
                                         size_t image_len,
                                         const char *expected_hex)
@@ -2411,6 +2521,20 @@ static bool verify_partition_sha256_hex(const esp_partition_t *part,
     return match;
 }
 
+static const char *s_ota_active_url = NULL;
+
+static esp_err_t ota_http_client_init_cb(esp_http_client_handle_t client)
+{
+    esp_http_client_set_header(client, "User-Agent", "CleanSlate-ESP32/" CONFIG_CS_FIRMWARE_VERSION);
+    esp_http_client_set_header(client, "X-Firmware-Version", CONFIG_CS_FIRMWARE_VERSION);
+    const char *dev_id = wifi_manager_get_device_id();
+    if (dev_id && dev_id[0]) {
+        esp_http_client_set_header(client, "X-Device-Id", dev_id);
+    }
+    attach_device_auth_header(client, s_ota_active_url);
+    return ESP_OK;
+}
+
 esp_err_t api_client_check_and_run_ota(const char *current_version,
                                        bool *update_avail_out,
                                        char *detail_out,
@@ -2437,9 +2561,10 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
 
     char base[192];
     settings_store_get_api_base_url(base, sizeof(base));
-    char url[288];
-    snprintf(url, sizeof(url), "%s/api/v1/firmware/check?current_version=%s",
-             base, current_version);
+    const char *dev_id = wifi_manager_get_device_id();
+    char url[320];
+    snprintf(url, sizeof(url), "%s/api/v1/firmware/check?current_version=%s&device_id=%s",
+             base, current_version, (dev_id && dev_id[0]) ? dev_id : "");
 
     char *body = NULL;
     size_t body_len = 0;
@@ -2470,6 +2595,9 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
     }
 
     if (!update_avail) {
+        if (json_obj_get(root, "session_token", &fv) && !json_is_null(fv)) {
+            json_as_str(fv, s_ota_session_token, sizeof(s_ota_session_token));
+        }
         if (detail_out && detail_cap > 0) {
             snprintf(detail_out, detail_cap, "%s", latest_ver[0] ? latest_ver : current_version);
         }
@@ -2500,6 +2628,29 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
                  (dl_path[0] == '/') ? "" : "/",
                  dl_path);
     }
+    if (dev_id && dev_id[0] && strstr(ota_url, "device_id=") == NULL) {
+        size_t ota_len = strlen(ota_url);
+        snprintf(ota_url + ota_len, sizeof(ota_url) - ota_len, "%sdevice_id=%s",
+                 strchr(ota_url, '?') ? "&" : "?", dev_id);
+    }
+
+    char base_origin[160] = {0};
+    char ota_origin[160] = {0};
+    extract_url_origin(base, base_origin, sizeof(base_origin));
+    extract_url_origin(ota_url, ota_origin, sizeof(ota_origin));
+#if CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP
+    bool ota_scheme_ok = (strncmp(ota_url, "https://", 8) == 0 || strncmp(ota_url, "http://", 7) == 0);
+#else
+    bool ota_scheme_ok = (strncmp(ota_url, "https://", 8) == 0);
+#endif
+    if (!ota_scheme_ok || !base_origin[0] || !ota_origin[0] ||
+        strcasecmp(base_origin, ota_origin) != 0) {
+        ESP_LOGE(TAG, "OTA aborted: untrusted download URL origin");
+        if (detail_out && detail_cap > 0) {
+            snprintf(detail_out, detail_cap, "Untrusted OTA URL");
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
 
     ESP_LOGI(TAG, "OTA update available (%s -> %s), downloading %s",
              current_version, latest_ver, ota_url);
@@ -2511,6 +2662,7 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
         on_progress("updating", ver_label);
     }
 
+    s_ota_active_url = ota_url;
     esp_http_client_config_t http_cfg = {
         .url = ota_url,
         .timeout_ms = 20000,
@@ -2521,6 +2673,7 @@ esp_err_t api_client_check_and_run_ota(const char *current_version,
     };
     esp_https_ota_config_t ota_cfg = {
         .http_config = &http_cfg,
+        .http_client_init_cb = ota_http_client_init_cb,
     };
 
     const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);

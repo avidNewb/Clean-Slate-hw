@@ -108,6 +108,21 @@ def main() -> int:
         default=os.environ.get("CS_OTA_ALLOW_DOWNGRADE", "").lower() in ("1", "true", "yes"),
         help="Pass allow_downgrade=true to server",
     )
+    parser.add_argument(
+        "--build-secret",
+        default=os.environ.get("CS_BUILD_SECRET", ""),
+        help="Per-release build secret for X-Firmware-Proof HMAC (default: $CS_BUILD_SECRET or CONFIG_CS_BUILD_SECRET)",
+    )
+    parser.add_argument(
+        "--stage-only",
+        action="store_true",
+        help="Upload firmware without changing the active fleet release.",
+    )
+    parser.add_argument(
+        "--target-device",
+        default="",
+        help="Stage and push this firmware ONLY to the specified device_id (leaves active fleet release unchanged).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print upload metadata without sending")
     args = parser.parse_args()
 
@@ -127,18 +142,33 @@ def main() -> int:
     sha256 = hashlib.sha256(fw_bytes).hexdigest()
     upload_name = f"cleanslate-{version}.bin"
 
+    target_dev = args.target_device.strip()
+    is_staged = bool(args.stage_only or target_dev)
     print(f"Pushing Clean Slate firmware {version} ({len(fw_bytes)} bytes, sha256={sha256[:12]}...)")
+    if target_dev:
+        print(f"Canary push: staging {version} for device '{target_dev}' ONLY (fleet active release unchanged)")
+    elif is_staged:
+        print(f"Staged upload: {version} will NOT replace the active fleet release")
     print(f"Target: {endpoint} as {upload_name}")
 
     if args.dry_run:
         return 0
 
+    build_secret = args.build_secret.strip() or read_sdkconfig_value(sdkconfig_path, "CONFIG_CS_BUILD_SECRET").strip()
+    fields = {
+        "version": version,
+        "release_notes": args.notes,
+        "allow_downgrade": "true" if args.allow_downgrade else "false",
+    }
+    if build_secret:
+        fields["build_secret"] = build_secret
+    if is_staged:
+        fields["stage_only"] = "true"
+    if target_dev:
+        fields["target_device_id"] = target_dev
+
     body, content_type = build_multipart_body(
-        fields={
-            "version": version,
-            "release_notes": args.notes,
-            "allow_downgrade": "true" if args.allow_downgrade else "false",
-        },
+        fields=fields,
         file_field="file",
         upload_filename=upload_name,
         file_bytes=fw_bytes,
@@ -184,6 +214,18 @@ def main() -> int:
     srv_ver = parsed.get("latest_version")
     srv_sha = parsed.get("sha256")
     srv_size = parsed.get("size_bytes")
+    if is_staged:
+        matched = next(
+            (r for r in (parsed.get("releases") or []) if r.get("filename") == upload_name),
+            None,
+        )
+        print(
+            f"Staged upload succeeded: uploaded={upload_name}, active_fleet_version={srv_ver}"
+        )
+        if matched and matched.get("sha256", "").lower() != sha256.lower():
+            print("WARNING: Staged release SHA-256 mismatch!", file=sys.stderr)
+            return 1
+        return 0
     print(
         f"Upload succeeded: latest_version={srv_ver}, filename={parsed.get('filename')}, "
         f"size={srv_size}, sha256={srv_sha}"

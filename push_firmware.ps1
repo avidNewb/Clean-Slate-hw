@@ -31,6 +31,9 @@ param(
     [switch]$Bump,
     [switch]$NoBuild,
     [switch]$AllowDowngrade,
+    [switch]$NoRotateSecret,
+    [switch]$StageOnly,
+    [string]$TargetDevice = "",
     [switch]$Check,
     [string]$IdfProfile = "C:\Espressif\tools\Microsoft.v6.0.2.PowerShell_profile.ps1"
 )
@@ -54,6 +57,10 @@ try {
                 Set-Item -Path "Env:$k" -Value $v
             }
         }
+    }
+
+    if (-not $env:IDF_PYTHON_CHECK_CONSTRAINTS) {
+        $env:IDF_PYTHON_CHECK_CONSTRAINTS = "0"
     }
 
     # 2. Load ESP-IDF PowerShell environment if idf.py isn't already available
@@ -89,6 +96,20 @@ try {
         }
     }
 
+    function Set-BuildSecret([string]$Path, [string]$Secret) {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        $content = Get-Content -LiteralPath $Path -Raw
+        $pattern = '(?m)^CONFIG_CS_BUILD_SECRET="[^"]*"\s*$'
+        $line = "CONFIG_CS_BUILD_SECRET=`"$Secret`""
+        if ($content -match $pattern) {
+            $updated = [regex]::Replace($content, $pattern, $line)
+        } else {
+            $sep = if ($content.EndsWith("`n")) { "" } else { "`n" }
+            $updated = "$content$sep$line`n"
+        }
+        Set-Content -LiteralPath $Path -Value $updated -NoNewline -Encoding UTF8
+    }
+
     $currentVer = Get-FirmwareVersion $SdkConfigPath
     if (-not $currentVer) {
         $currentVer = Get-FirmwareVersion $SdkDefaultsPath
@@ -122,6 +143,20 @@ try {
         Write-Host "Firmware version: $currentVer" -ForegroundColor Cyan
     }
 
+    # 3b. Automatically rotate per-release CONFIG_CS_BUILD_SECRET in sdkconfig (never sdkconfig.defaults)
+    if (-not $NoBuild -and -not $NoRotateSecret -and -not $Check) {
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        $bytes = New-Object byte[] 16
+        try {
+            $rng.GetBytes($bytes)
+        } finally {
+            $rng.Dispose()
+        }
+        $newSecret = ($bytes | ForEach-Object { $_.ToString("x2") }) -join ""
+        Set-BuildSecret $SdkConfigPath $newSecret
+        Write-Host "Rotated CONFIG_CS_BUILD_SECRET ($($newSecret.Substring(0,6))...)" -ForegroundColor Yellow
+    }
+
     # 4. Resolve admin token (prompt securely if missing and not running a dry-run)
     $resolvedToken = if ($Token) { $Token.Trim() } elseif ($env:CS_OTA_ADMIN_TOKEN) { $env:CS_OTA_ADMIN_TOKEN.Trim() } else { "" }
     if (-not $resolvedToken -and -not $Check) {
@@ -143,6 +178,8 @@ try {
     if ($resolvedToken)  { $idfArgs += @("--token", $resolvedToken) }
     if ($Notes)          { $idfArgs += @("--notes", $Notes) }
     if ($AllowDowngrade) { $idfArgs += "--allow-downgrade" }
+    if ($StageOnly)      { $idfArgs += "--stage-only" }
+    if ($TargetDevice)   { $idfArgs += @("--target-device", $TargetDevice) }
     if ($NoBuild)        { $idfArgs += "--no-build" }
     if ($Check)          { $idfArgs += "--check" }
 

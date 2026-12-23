@@ -33,10 +33,11 @@ typedef struct {
     void (*on_request_refresh)(void);
     void (*on_request_ota)(void);
     void (*on_audio_action)(const char *action);
-    bool (*is_admin_unlocked)(void);
+    bool (*verify_admin_session)(const char *token);
     bool (*is_admin_pin_active)(void);
-    void (*on_request_admin_pin)(void);
-    bool (*on_verify_admin_pin)(const char *pin);
+    bool (*on_request_admin_pin)(char *out_challenge, size_t cap, uint32_t *retry_after_sec_out);
+    int (*on_verify_admin_pin)(const char *pin, char *out_token, size_t token_cap, uint32_t *retry_after_sec_out);
+    bool (*on_claim_admin_session)(const char *challenge, char *out_token, size_t token_cap);
 } web_portal_hooks_t;
 
 /**
