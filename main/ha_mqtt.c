@@ -211,10 +211,53 @@ static void publish_all_discovery(void)
         pub_trigger_discovery("remote_hold", "button_long_press", "remote_hold", "remote_hold", rem_en);
     }
 
-    /* 11. Per-Alarm Home Assistant Triggers */
+    /* 11. Smart Remote Click Labels (configurable text entities in HA) */
+    {
+        static const struct {
+            const char *obj_id;
+            const char *name;
+            const char *icon;
+            uint8_t slot;
+        } k_lbls[4] = {
+            { "remote_lbl_1", "Remote 1x Label",   "mdi:numeric-1-box-outline", 1 },
+            { "remote_lbl_2", "Remote 2x Label",   "mdi:numeric-2-box-outline", 2 },
+            { "remote_lbl_3", "Remote 3x Label",   "mdi:numeric-3-box-outline", 3 },
+            { "remote_lbl_4", "Remote Hold Label", "mdi:gesture-tap-hold",      4 },
+        };
+        for (int i = 0; i < 4; i++) {
+            snprintf(extra, sizeof(extra),
+                     "\"name\":\"%s\",\"ic\":\"%s\","
+                     "\"cmd_t\":\"%s/remote_lbl%u/set\",\"stat_t\":\"%s/remote_lbl%u/state\","
+                     "\"max\":11,\"ent_cat\":\"config\"",
+                     k_lbls[i].name, k_lbls[i].icon,
+                     s_base, (unsigned)k_lbls[i].slot,
+                     s_base, (unsigned)k_lbls[i].slot);
+            pub_discovery("text", k_lbls[i].obj_id, extra);
+        }
+    }
+
+    /* 12. Per-Alarm Home Assistant Triggers */
     ha_mqtt_publish_alarm_discovery();
 
     ESP_LOGI(TAG, "Published Home Assistant MQTT discovery (%s)", s_base);
+}
+
+static void publish_remote_label_states(void)
+{
+    if (!s_client || !s_connected) return;
+    cs_local_settings_t loc;
+    settings_store_get(&loc);
+    const char *vals[4] = {
+        loc.ha_remote_lbl1[0] ? loc.ha_remote_lbl1 : "LIGHTS",
+        loc.ha_remote_lbl2[0] ? loc.ha_remote_lbl2 : "MOVIE",
+        loc.ha_remote_lbl3[0] ? loc.ha_remote_lbl3 : "FAN",
+        loc.ha_remote_lbl4[0] ? loc.ha_remote_lbl4 : "BEDTIME",
+    };
+    char topic[96];
+    for (int i = 0; i < 4; i++) {
+        snprintf(topic, sizeof(topic), "%s/remote_lbl%d/state", s_base, i + 1);
+        esp_mqtt_client_publish(s_client, topic, vals[i], 0, 0, 1);
+    }
 }
 
 static void pub_alarm_trigger_slot(uint8_t slot, const char *phase, const cs_alarm_item_t *item)
@@ -277,6 +320,7 @@ void ha_mqtt_publish_alarm_discovery(void)
         pub_alarm_trigger_slot(i, "ring", it);
         pub_alarm_trigger_slot(i, "dismiss", it);
     }
+    publish_remote_label_states();
 }
 
 void ha_mqtt_publish_alarm_event(const cs_alarm_item_t *item, const char *phase)
@@ -422,6 +466,11 @@ static void handle_incoming_message(const char *topic, int topic_len, const char
         s_cb.on_trigger_alarm(lbl, fld, trk, dur);
     } else if (strcmp(sub, "alarm/quick") == 0) {
         if (s_cb.on_quick_alarm) s_cb.on_quick_alarm(pbuf);
+    } else if (strncmp(sub, "remote_lbl", 10) == 0 &&
+               sub[10] >= '1' && sub[10] <= '4' &&
+               strcmp(sub + 11, "/set") == 0) {
+        uint8_t idx = (uint8_t)(sub[10] - '1');
+        if (s_cb.on_remote_label) s_cb.on_remote_label(idx, pbuf);
     }
 }
 
@@ -600,6 +649,8 @@ void ha_mqtt_publish_state(const ha_mqtt_state_t *st)
     snprintf(topic, sizeof(topic), "%s/rssi", s_base);
     snprintf(val, sizeof(val), "%d", st->rssi);
     esp_mqtt_client_publish(s_client, topic, val, 0, 0, 0);
+
+    publish_remote_label_states();
 }
 
 void ha_mqtt_publish_remote_event(const char *event_name)

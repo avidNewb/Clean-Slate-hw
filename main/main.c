@@ -1651,6 +1651,40 @@ static void ha_on_quick_alarm(const char *hhmm_or_off)
     }
 }
 
+static void ha_on_remote_label(uint8_t slot_index, const char *label)
+{
+    if (slot_index >= 4 || !label) return;
+    static const char *const k_defaults[4] = {"LIGHTS", "MOVIE", "FAN", "BEDTIME"};
+
+    const char *s = label;
+    while (*s && isspace((unsigned char)*s)) s++;
+    char clean[12];
+    size_t len = 0;
+    while (s[len] && len < 11) {
+        clean[len] = s[len];
+        len++;
+    }
+    while (len > 0 && isspace((unsigned char)clean[len - 1])) {
+        len--;
+    }
+    clean[len] = '\0';
+
+    const char *final_lbl = clean[0] ? clean : k_defaults[slot_index];
+    cs_local_settings_t local;
+    settings_store_get(&local);
+    char *targets[4] = {
+        local.ha_remote_lbl1,
+        local.ha_remote_lbl2,
+        local.ha_remote_lbl3,
+        local.ha_remote_lbl4,
+    };
+    snprintf(targets[slot_index], sizeof(local.ha_remote_lbl1), "%s", final_lbl);
+    settings_store_save(&local);
+
+    if (s_render_task) xTaskNotifyGive(s_render_task);
+    publish_ha_state_now();
+}
+
 static bool is_quiet_now(void)
 {
     bool q_mode = false;
@@ -4291,6 +4325,7 @@ void app_main(void)
         .on_button = ha_on_button,
         .on_trigger_alarm = ha_on_trigger_alarm,
         .on_quick_alarm = ha_on_quick_alarm,
+        .on_remote_label = ha_on_remote_label,
     };
     ha_mqtt_init(&ha_cbs);
 

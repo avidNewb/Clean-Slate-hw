@@ -21,6 +21,7 @@ typedef struct {
     void (*on_button)(const char *button_id);
     void (*on_trigger_alarm)(const char *label, uint8_t folder, uint8_t track, uint16_t duration_sec);
     void (*on_quick_alarm)(const char *hhmm_or_off);
+    void (*on_remote_label)(uint8_t slot_index, const char *label);
 } ha_mqtt_callbacks_t;
 
 typedef struct {
