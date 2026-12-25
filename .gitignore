@@ -8,3 +8,5 @@ dependencies.lock
 *.map
 .vscode/
 .env.ota
+__pycache__/
+*.pyc
