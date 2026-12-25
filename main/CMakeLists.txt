@@ -1,3 +1,10 @@
+set(CS_TARGET_REQUIRES "")
+if(IDF_TARGET STREQUAL "esp32s31")
+    list(APPEND CS_TARGET_REQUIRES esp_driver_parlio)
+elseif(IDF_TARGET STREQUAL "esp32s3")
+    list(APPEND CS_TARGET_REQUIRES esp_driver_dma esp_hal_lcd)
+endif()
+
 idf_component_register(
     SRCS
         "main.c"
@@ -21,9 +28,7 @@ idf_component_register(
     REQUIRES
         esp_driver_gpio
         esp_driver_i2s
-        esp_driver_pcnt
-        esp_driver_uart
-        esp_adc
+        esp_driver_i2c
         esp_wifi
         esp_netif
         esp_event
@@ -37,11 +42,11 @@ idf_component_register(
         esp_timer
         nvs_flash
         esp_hw_support
-        esp_hal_i2s
-        esp_hal_lcd
         soc
         esp_rom
         espressif__mdns
+        joltwallet__littlefs
+        ${CS_TARGET_REQUIRES}
 )
 
 # Gzip web_ui.html and remote_ui.html at build time (~225 KB -> ~45 KB flash savings)

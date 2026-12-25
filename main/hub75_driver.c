@@ -1,5 +1,6 @@
 #include "hub75_driver.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -11,25 +12,32 @@
 #include "freertos/task.h"
 #include "esp_attr.h"
 #include "esp_check.h"
-#include "esp_clk_tree.h"
 #include "esp_heap_caps.h"
-#include "esp_intr_alloc.h"
 #include "esp_log.h"
-#include "esp_rom_gpio.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
-#include "soc/lldesc.h"
-#include "hal/i2s_hal.h"
-#include "hal/i2s_ll.h"
-#include "hal/i2s_types.h"
+
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "driver/parlio_tx.h"
+#elif CONFIG_IDF_TARGET_ESP32S3
+#include "esp_clk_tree.h"
+#include "esp_rom_gpio.h"
+#include "esp_private/gdma.h"
+#include "esp_private/gdma_link.h"
+#include "esp_private/periph_ctrl.h"
+#include "hal/lcd_hal.h"
+#include "hal/lcd_ll.h"
 #include "hal/lcd_periph.h"
 #include "hal/lcd_types.h"
-#include "esp_private/i2s_platform.h"
+#include "soc/soc_caps.h"
+#else
+#error "hub75_driver.c supports ESP32-S31 (PARLIO TX) and ESP32-S3 (LCD_CAM I80)"
+#endif
 
 static const char *TAG = "hub75";
 
 // ---------------------------------------------------------------------------
-// 16-bit DMA word bit assignments (mapped to I2S0O_DATA_OUT8_IDX..23_IDX)
+// 16-bit DMA word bit assignments (bits 0..12 active, bits 13..15 unused)
 // ---------------------------------------------------------------------------
 #define BIT_R1   (1U << 0)
 #define BIT_G1   (1U << 1)
@@ -58,10 +66,7 @@ static const char *TAG = "hub75";
 #define FRAME_TOTAL_WORDS      (CS_HUB75_SCAN_ROWS * WORDS_PER_ROW)
 #define FRAME_TOTAL_BYTES      (FRAME_TOTAL_WORDS * sizeof(uint16_t))
 
-#define I2S_BUS_ID             0
-#define I2S_PERIPH_CLK_PRESCALE 2 // 160 MHz / 2 = 80 MHz
-
-static const int s_data_gpios[13] = {
+static const gpio_num_t s_data_gpios[13] = {
     CS_PIN_HUB75_R1,
     CS_PIN_HUB75_G1,
     CS_PIN_HUB75_B1,
@@ -77,21 +82,25 @@ static const int s_data_gpios[13] = {
     CS_PIN_HUB75_OE,
 };
 
-// CIE 1931-like gamma 2.2 LUT (0..255 -> 0..255)
+// CIE-like gamma 1.5 LUT (0..255 -> 0..255)
 static uint8_t s_gamma_lut[256];
 
-static i2s_hal_context_t s_i2s_hal;
-static intr_handle_t s_i2s_intr = NULL;
-static volatile uint32_t s_frame_eof_count = 0;
-
 static uint16_t *s_dma_buf[2] = {NULL, NULL};
-static lldesc_t *s_dma_ring[2] = {NULL, NULL};
-static int s_desc_count = 0;
 static int s_front_idx = 0;
 
+#if CONFIG_IDF_TARGET_ESP32S31
+static parlio_tx_unit_handle_t s_parlio_tx = NULL;
+static volatile uint32_t s_buf_switch_count = 0;
+#elif CONFIG_IDF_TARGET_ESP32S3
+#define LCD_BUS_ID             0
+#define LCD_DMA_MAX_NODE_BYTES 4092U
+static lcd_hal_context_t s_lcd_hal;
+static gdma_channel_handle_t s_dma_chan = NULL;
+static gdma_link_list_handle_t s_dma_link[2] = {NULL, NULL};
+static volatile uint32_t s_frame_eof_count = 0;
+#endif
+
 static uint8_t s_shadow_fb[CS_HUB75_WIDTH * CS_HUB75_HEIGHT * 3];
-/* Scratch buffer for apply_status_dot + DMA encoding; kept off task stacks (6 KiB).
- * Guarded by s_lock during runtime swaps and single-threaded during hub75_init. */
 static uint8_t s_work_fb[CS_HUB75_WIDTH * CS_HUB75_HEIGHT * 3];
 static uint8_t s_brightness = CONFIG_CS_HUB75_DEFAULT_BRIGHTNESS;
 static hub75_status_indicator_t s_status_indicator = HUB75_STATUS_NONE;
@@ -101,21 +110,19 @@ static bool s_initialized = false;
 static void init_gamma_lut(void)
 {
     for (int i = 0; i < 256; i++) {
-        // Gamma 1.5 preserves LED contrast without crushing midtones at low indoor brightness
         float norm = (float)i / 255.0f;
         float corrected = powf(norm, 1.5f);
         int val = (int)(corrected * 255.0f + 0.5f);
         if (i > 0 && val == 0) {
-            val = 1; // preserve dimmest non-zero pixels
+            val = 1;
         }
         s_gamma_lut[i] = (uint8_t)(val > 255 ? 255 : val);
     }
 }
 
-// Classic ESP32 I2S 16-bit parallel mode transmits halfwords in swapped pairs (idx ^ 1)
 static inline void dma_write_word(uint16_t *buf, size_t word_idx, uint16_t val)
 {
-    buf[word_idx ^ 1U] = val;
+    buf[word_idx] = val;
 }
 
 static uint16_t row_addr_bits(int row)
@@ -153,7 +160,6 @@ static void build_dma_buffer(uint16_t *dma_buf, const uint8_t *rgb888, uint8_t b
     memcpy(s_work_fb, rgb888, sizeof(s_work_fb));
     apply_status_dot(s_work_fb);
 
-    // Pre-apply gamma LUT once across the 6,144-byte framebuffer instead of 8x inside the BCM loop
     for (size_t i = 0; i < sizeof(s_work_fb); i++) {
         s_work_fb[i] = s_gamma_lut[s_work_fb[i]];
     }
@@ -188,8 +194,6 @@ static void build_dma_buffer(uint16_t *dma_buf, const uint8_t *rgb888, uint8_t b
         }
 
         // 3. Shift next bit-plane (row, b) while displaying (prev_row, prev_b) across cols 0..60.
-        // Cols 61..63 stay blanked (OE=1), and BIT_LAT pulses ONLY on col 63 so no trailing zeros
-        // are clocked through a transparent latch (prevents 2-column left shift).
         const uint8_t bit_mask = (uint8_t)(1U << b);
         const uint8_t *upper_row = &s_work_fb[(size_t)row * CS_HUB75_WIDTH * 3];
         const uint8_t *lower_row = &s_work_fb[((size_t)row + CS_HUB75_SCAN_ROWS) * CS_HUB75_WIDTH * 3];
@@ -227,47 +231,150 @@ static void build_dma_buffer(uint16_t *dma_buf, const uint8_t *rgb888, uint8_t b
     }
 }
 
-static IRAM_ATTR void i2s_eof_isr(void *arg)
+static void apply_low_emi_drive_cap(void)
 {
-    i2s_dev_t *dev = s_i2s_hal.dev;
-    uint32_t status = i2s_ll_get_intr_status(dev);
-    if (status & I2S_LL_EVENT_TX_EOF) {
-        i2s_ll_clear_intr_status(dev, I2S_LL_EVENT_TX_EOF);
-        s_frame_eof_count = s_frame_eof_count + 1;
+    for (size_t i = 0; i < sizeof(s_data_gpios) / sizeof(s_data_gpios[0]); i++) {
+        gpio_set_drive_capability(s_data_gpios[i], GPIO_DRIVE_CAP_0);
     }
+    gpio_set_drive_capability(CS_PIN_HUB75_CLK, GPIO_DRIVE_CAP_0);
+}
+
+#if CONFIG_IDF_TARGET_ESP32S31
+// ===========================================================================
+// ESP32-S31 Backend: PARLIO TX (16-bit parallel + hardware loop transmission)
+// ===========================================================================
+static bool IRAM_ATTR parlio_buf_switched_cb(parlio_tx_unit_handle_t tx_unit,
+                                             const parlio_tx_buffer_switched_event_data_t *edata,
+                                             void *user_ctx)
+{
+    (void)tx_unit;
+    (void)edata;
+    (void)user_ctx;
+    s_buf_switch_count = s_buf_switch_count + 1;
+    return false;
 }
 
 static void swap_dma_buffers_locked(void)
 {
     const int back_idx = 1 - s_front_idx;
+    build_dma_buffer(s_dma_buf[back_idx], s_shadow_fb, s_brightness);
 
+    const uint32_t before = s_buf_switch_count;
+    const parlio_transmit_config_t tx_cfg = {
+        .idle_value = BIT_OE,
+        .flags = {
+            .loop_transmission = 1,
+        },
+    };
+    esp_err_t err = parlio_tx_unit_transmit(s_parlio_tx, s_dma_buf[back_idx],
+                                            FRAME_TOTAL_BYTES * 8U, &tx_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "PARLIO transmit swap failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    int64_t deadline_us = esp_timer_get_time() + 50000;
+    while ((int32_t)(s_buf_switch_count - before) < 1) {
+        if (esp_timer_get_time() > deadline_us) {
+            break;
+        }
+        vTaskDelay(1);
+    }
+    s_front_idx = back_idx;
+}
+
+static esp_err_t backend_init(uint32_t pclk_hz)
+{
+    parlio_tx_unit_config_t cfg = {
+        .clk_src = PARLIO_CLK_SRC_DEFAULT,
+        .clk_in_gpio_num = GPIO_NUM_NC,
+        .input_clk_src_freq_hz = 0,
+        .output_clk_freq_hz = pclk_hz,
+        .data_width = 16,
+        .clk_out_gpio_num = CS_PIN_HUB75_CLK,
+        .valid_gpio_num = GPIO_NUM_NC,
+        .trans_queue_depth = 4,
+        .max_transfer_size = FRAME_TOTAL_BYTES,
+        .dma_burst_size = 64,
+#ifdef CONFIG_CS_HUB75_CLK_PHASE_INV
+        .shift_edge = PARLIO_SHIFT_EDGE_NEG,
+#else
+        .shift_edge = PARLIO_SHIFT_EDGE_POS,
+#endif
+        .bit_pack_order = PARLIO_BIT_PACK_ORDER_LSB,
+    };
+
+    for (size_t i = 0; i < 16; i++) {
+        cfg.data_gpio_nums[i] = (i < 13) ? s_data_gpios[i] : GPIO_NUM_NC;
+    }
+
+    ESP_RETURN_ON_ERROR(parlio_new_tx_unit(&cfg, &s_parlio_tx), TAG, "parlio_new_tx_unit failed");
+    apply_low_emi_drive_cap();
+
+    const parlio_tx_event_callbacks_t cbs = {
+        .on_buffer_switched = parlio_buf_switched_cb,
+    };
+    ESP_RETURN_ON_ERROR(parlio_tx_unit_register_event_callbacks(s_parlio_tx, &cbs, NULL),
+                        TAG, "parlio callback register failed");
+    ESP_RETURN_ON_ERROR(parlio_tx_unit_enable(s_parlio_tx), TAG, "parlio_tx_unit_enable failed");
+
+    s_front_idx = 0;
+    const parlio_transmit_config_t tx_cfg = {
+        .idle_value = BIT_OE,
+        .flags = {
+            .loop_transmission = 1,
+        },
+    };
+    ESP_RETURN_ON_ERROR(parlio_tx_unit_transmit(s_parlio_tx, s_dma_buf[0],
+                                                FRAME_TOTAL_BYTES * 8U, &tx_cfg),
+                        TAG, "initial PARLIO loop transmit failed");
+
+    uint32_t refresh_hz = pclk_hz / FRAME_TOTAL_WORDS;
+    ESP_LOGI(TAG, "HUB75 PARLIO TX started (ESP32-S31): PCLK=%" PRIu32 " Hz (~%" PRIu32 " Hz refresh)",
+             pclk_hz, refresh_hz);
+    return ESP_OK;
+}
+
+#elif CONFIG_IDF_TARGET_ESP32S3
+// ===========================================================================
+// ESP32-S3 Backend: LCD_CAM I80 (16-bit continuous circular GDMA)
+// ===========================================================================
+static bool IRAM_ATTR lcd_gdma_eof_cb(gdma_channel_handle_t dma_chan,
+                                      gdma_event_data_t *event_data,
+                                      void *user_data)
+{
+    (void)dma_chan;
+    (void)event_data;
+    (void)user_data;
+    s_frame_eof_count = s_frame_eof_count + 1;
+    return false;
+}
+
+static void swap_dma_buffers_locked(void)
+{
+    const int back_idx = 1 - s_front_idx;
     build_dma_buffer(s_dma_buf[back_idx], s_shadow_fb, s_brightness);
 
     // Ensure back ring loops onto itself once entered
-    s_dma_ring[back_idx][s_desc_count - 1].qe.stqe_next = &s_dma_ring[back_idx][0];
-
-    // Memory barrier so DMA sees all pixel and descriptor writes before splicing the ring
+    gdma_link_concat(s_dma_link[back_idx], -1, s_dma_link[back_idx], 0);
     __sync_synchronize();
 
-    // Atomically splice front ring's tail into back ring's head at frame boundary
-    s_dma_ring[s_front_idx][s_desc_count - 1].qe.stqe_next = &s_dma_ring[back_idx][0];
+    // Splice front ring's tail into back ring's head at the frame boundary
+    gdma_link_concat(s_dma_link[s_front_idx], -1, s_dma_link[back_idx], 0);
 
-    // Wait for 2 frame EOFs (~3-4 ms) so DMA is guaranteed to be running inside back ring
     uint32_t start = s_frame_eof_count;
-    int64_t deadline_us = esp_timer_get_time() + 50000; // 50 ms safety timeout
+    int64_t deadline_us = esp_timer_get_time() + 50000;
     while ((int32_t)(s_frame_eof_count - start) < 2) {
         if (esp_timer_get_time() > deadline_us) {
             break;
         }
         vTaskDelay(1);
     }
-
     s_front_idx = back_idx;
 }
 
-static esp_err_t configure_hub75_gpios(void)
+static esp_err_t configure_s3_lcd_gpios(void)
 {
-    // Configure all 13 data/address/control pins + CLK as outputs via GPIO matrix
     for (size_t i = 0; i < sizeof(s_data_gpios) / sizeof(s_data_gpios[0]); i++) {
         gpio_config_t cfg = {
             .pin_bit_mask = (1ULL << s_data_gpios[i]),
@@ -277,13 +384,11 @@ static esp_err_t configure_hub75_gpios(void)
             .intr_type = GPIO_INTR_DISABLE,
         };
         ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "gpio_config failed for pin %d", s_data_gpios[i]);
-        // 16-bit I2S parallel LCD mode uses data_sigs[i + 8] (I2S0O_DATA_OUT8_IDX..23_IDX)
         esp_rom_gpio_connect_out_signal(s_data_gpios[i],
-                                        soc_lcd_i2s_signals[I2S_BUS_ID].data_sigs[i + 8],
+                                        soc_lcd_i80_signals[LCD_BUS_ID].data_sigs[i],
                                         false, false);
     }
 
-    // Drive unused high bits (bits 13..15) unused — nothing connected
     gpio_config_t clk_cfg = {
         .pin_bit_mask = (1ULL << CS_PIN_HUB75_CLK),
         .mode = GPIO_MODE_OUTPUT,
@@ -298,10 +403,97 @@ static esp_err_t configure_hub75_gpios(void)
     invert_clk = true;
 #endif
     esp_rom_gpio_connect_out_signal(CS_PIN_HUB75_CLK,
-                                    soc_lcd_i2s_signals[I2S_BUS_ID].wr_sig,
+                                    soc_lcd_i80_signals[LCD_BUS_ID].wr_sig,
                                     invert_clk, false);
+    apply_low_emi_drive_cap();
     return ESP_OK;
 }
+
+static esp_err_t backend_init(uint32_t pclk_hz)
+{
+    PERIPH_RCC_ACQUIRE_ATOMIC(soc_lcd_i80_signals[LCD_BUS_ID].module, ref_count) {
+        if (ref_count == 0) {
+            lcd_ll_enable_bus_clock(LCD_BUS_ID, true);
+            lcd_ll_reset_register(LCD_BUS_ID);
+        }
+    }
+
+    lcd_hal_init(&s_lcd_hal, LCD_BUS_ID);
+
+    uint32_t src_clk_hz = 0;
+    ESP_RETURN_ON_ERROR(esp_clk_tree_src_get_freq_hz((soc_module_clk_t)LCD_CLK_SRC_PLL160M,
+                                                       ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
+                                                       &src_clk_hz),
+                        TAG, "LCD clk tree query failed");
+
+    // Divide 160 MHz PLL by 2 -> 80 MHz LCD module clock, then integer pixel prescale
+    const uint32_t group_div = 2U;
+    const uint32_t mod_clk_hz = src_clk_hz / group_div;
+    uint32_t pclk_div = (mod_clk_hz + pclk_hz / 2U) / pclk_hz;
+    if (pclk_div < 2U) pclk_div = 2U;
+    if (pclk_div > 64U) pclk_div = 64U;
+
+    lcd_ll_select_clk_src(LCD_BUS_ID, LCD_CLK_SRC_PLL160M);
+    lcd_ll_set_group_clock_coeff(LCD_BUS_ID, (int)group_div, 0, 0);
+    lcd_ll_enable_clock(s_lcd_hal.dev, true);
+    lcd_ll_reset(s_lcd_hal.dev);
+    lcd_ll_fifo_reset(s_lcd_hal.dev);
+
+    lcd_ll_enable_rgb_mode(s_lcd_hal.dev, false);
+    lcd_ll_enable_color_convert(s_lcd_hal.dev, false);
+    lcd_ll_set_dma_read_stride(s_lcd_hal.dev, 16);
+    lcd_ll_set_data_wire_width(s_lcd_hal.dev, 16);
+    lcd_ll_set_pixel_clock_prescale(s_lcd_hal.dev, pclk_div);
+    lcd_ll_set_pixel_clock_edge(s_lcd_hal.dev, false);
+    lcd_ll_set_phase_cycles(s_lcd_hal.dev, 0, 0, 1);
+    lcd_ll_enable_output_always_on(s_lcd_hal.dev, true); // Continuous circular DMA
+
+    // Allocate GDMA AHB TX channel connected to LCD0
+    gdma_channel_alloc_config_t dma_cfg = {};
+    ESP_RETURN_ON_ERROR(gdma_new_ahb_channel(&dma_cfg, &s_dma_chan, NULL), TAG, "gdma_new_ahb_channel failed");
+    ESP_RETURN_ON_ERROR(gdma_connect(s_dma_chan, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_LCD, 0)),
+                        TAG, "gdma_connect LCD failed");
+
+    gdma_tx_event_callbacks_t cbs = {
+        .on_trans_eof = lcd_gdma_eof_cb,
+    };
+    ESP_RETURN_ON_ERROR(gdma_register_tx_event_callbacks(s_dma_chan, &cbs, NULL),
+                        TAG, "gdma_register_tx_event_callbacks failed");
+
+    const uint32_t num_nodes = (uint32_t)((FRAME_TOTAL_BYTES + LCD_DMA_MAX_NODE_BYTES - 1U) / LCD_DMA_MAX_NODE_BYTES);
+    const gdma_link_list_config_t link_cfg = {
+        .num_items = num_nodes,
+        .item_alignment = 4,
+    };
+    for (int i = 0; i < 2; i++) {
+        ESP_RETURN_ON_ERROR(gdma_new_link_list(&link_cfg, &s_dma_link[i]), TAG, "gdma_new_link_list %d failed", i);
+        gdma_buffer_mount_config_t mount_cfg = {
+            .buffer = s_dma_buf[i],
+            .buffer_alignment = 4,
+            .length = FRAME_TOTAL_BYTES,
+            .flags = {
+                .mark_eof = 1,
+                .mark_final = GDMA_FINAL_LINK_TO_HEAD,
+            },
+        };
+        ESP_RETURN_ON_ERROR(gdma_link_mount_buffers(s_dma_link[i], 0, &mount_cfg, 1, NULL),
+                            TAG, "gdma_link_mount_buffers %d failed", i);
+    }
+
+    ESP_RETURN_ON_ERROR(configure_s3_lcd_gpios(), TAG, "HUB75 S3 GPIO config failed");
+
+    s_front_idx = 0;
+    ESP_RETURN_ON_ERROR(gdma_start(s_dma_chan, (intptr_t)gdma_link_get_head_addr(s_dma_link[0])),
+                        TAG, "gdma_start failed");
+    lcd_ll_start(s_lcd_hal.dev);
+
+    uint32_t actual_pclk = mod_clk_hz / pclk_div;
+    uint32_t refresh_hz = actual_pclk / FRAME_TOTAL_WORDS;
+    ESP_LOGI(TAG, "HUB75 LCD_CAM I80 started (ESP32-S3): PCLK=%" PRIu32 " Hz (~%" PRIu32 " Hz refresh)",
+             actual_pclk, refresh_hz);
+    return ESP_OK;
+}
+#endif
 
 esp_err_t hub75_init(void)
 {
@@ -315,90 +507,20 @@ esp_err_t hub75_init(void)
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock != NULL, ESP_ERR_NO_MEM, TAG, "mutex alloc failed");
 
-    s_desc_count = lldesc_get_required_num(FRAME_TOTAL_BYTES);
-    ESP_LOGI(TAG, "Allocating double DMA buffers: 2 x %u bytes (%d descriptors each)",
-             (unsigned)FRAME_TOTAL_BYTES, s_desc_count);
-
+    ESP_LOGI(TAG, "Allocating double DMA buffers: 2 x %u bytes", (unsigned)FRAME_TOTAL_BYTES);
     for (int i = 0; i < 2; i++) {
-        s_dma_buf[i] = heap_caps_aligned_calloc(4, 1, FRAME_TOTAL_BYTES,
+        s_dma_buf[i] = heap_caps_aligned_calloc(64, 1, FRAME_TOTAL_BYTES,
                                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
         ESP_RETURN_ON_FALSE(s_dma_buf[i] != NULL, ESP_ERR_NO_MEM, TAG, "DMA buffer %d alloc failed", i);
-
-        s_dma_ring[i] = heap_caps_calloc((size_t)s_desc_count, sizeof(lldesc_t),
-                                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
-        ESP_RETURN_ON_FALSE(s_dma_ring[i] != NULL, ESP_ERR_NO_MEM, TAG, "DMA ring %d alloc failed", i);
-
-        lldesc_setup_link(s_dma_ring[i], s_dma_buf[i], FRAME_TOTAL_BYTES, false);
-        s_dma_ring[i][s_desc_count - 1].qe.stqe_next = &s_dma_ring[i][0];
     }
 
     build_dma_buffer(s_dma_buf[0], s_shadow_fb, s_brightness);
     build_dma_buffer(s_dma_buf[1], s_shadow_fb, s_brightness);
 
-    ESP_RETURN_ON_ERROR(i2s_platform_acquire_occupation(I2S_CTLR_HP, I2S_BUS_ID, "hub75_i2s"),
-                        TAG, "I2S0 is occupied");
-
-    i2s_hal_init(&s_i2s_hal, I2S_BUS_ID);
-
-    uint32_t src_clk_hz = 0;
-    ESP_RETURN_ON_ERROR(esp_clk_tree_src_get_freq_hz((soc_module_clk_t)LCD_CLK_SRC_DEFAULT,
-                                                       ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
-                                                       &src_clk_hz),
-                        TAG, "clk tree query failed");
-
-    i2s_ll_tx_clk_set_src(s_i2s_hal.dev, (i2s_clock_src_t)LCD_CLK_SRC_DEFAULT);
-    i2s_ll_set_raw_mclk_div(s_i2s_hal.dev, I2S_PERIPH_CLK_PRESCALE, 1, 0);
-    uint32_t res_hz = src_clk_hz / I2S_PERIPH_CLK_PRESCALE; // 80 MHz
     uint32_t pclk_hz = (uint32_t)CONFIG_CS_HUB75_PCLK_MHZ * 1000000U;
-    uint32_t bck_div = res_hz / 2U / pclk_hz;
-    if (bck_div < 2) bck_div = 2;
-    if (bck_div > I2S_LL_BCK_MAX_PRESCALE) bck_div = I2S_LL_BCK_MAX_PRESCALE;
-
-    i2s_ll_tx_reset(s_i2s_hal.dev);
-    i2s_ll_tx_reset_dma(s_i2s_hal.dev);
-    i2s_ll_tx_reset_fifo(s_i2s_hal.dev);
-
-    i2s_ll_enable_lcd(s_i2s_hal.dev, true);
-    i2s_ll_tx_stop_on_fifo_empty(s_i2s_hal.dev, false); // Continuous circular DMA
-    i2s_ll_tx_set_slave_mod(s_i2s_hal.dev, false);
-    i2s_ll_tx_set_bits_mod(s_i2s_hal.dev, 16);
-    i2s_ll_tx_select_std_slot(s_i2s_hal.dev, I2S_STD_SLOT_BOTH, true);
-    i2s_ll_tx_enable_right_first(s_i2s_hal.dev, true);
-#if SOC_MODULE_SUPPORT(I2S, DMA_EQUAL)
-    i2s_ll_tx_enable_dma_equal(s_i2s_hal.dev, true);
-#endif
-    i2s_ll_tx_set_bck_div_num(s_i2s_hal.dev, bck_div);
-
-    i2s_ll_dma_enable_eof_on_fifo_empty(s_i2s_hal.dev, true);
-    i2s_ll_dma_enable_owner_check(s_i2s_hal.dev, false);
-    i2s_ll_dma_enable_auto_write_back(s_i2s_hal.dev, false);
-    i2s_ll_enable_dma(s_i2s_hal.dev, true);
-
-    ESP_RETURN_ON_ERROR(
-        esp_intr_alloc_intrstatus(soc_lcd_i2s_signals[I2S_BUS_ID].irq_id,
-                                  ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_SHARED | ESP_INTR_FLAG_LOWMED,
-                                  (uint32_t)i2s_ll_get_intr_status_reg(s_i2s_hal.dev),
-                                  I2S_LL_EVENT_TX_EOF,
-                                  i2s_eof_isr,
-                                  NULL,
-                                  &s_i2s_intr),
-        TAG, "I2S EOF interrupt alloc failed");
-
-    i2s_ll_clear_intr_status(s_i2s_hal.dev, I2S_LL_EVENT_TX_EOF);
-    i2s_ll_enable_intr(s_i2s_hal.dev, I2S_LL_EVENT_TX_EOF, true);
-
-    ESP_RETURN_ON_ERROR(configure_hub75_gpios(), TAG, "HUB75 GPIO config failed");
-
-    s_front_idx = 0;
-    i2s_ll_set_out_link_addr(s_i2s_hal.dev, (uint32_t)&s_dma_ring[s_front_idx][0]);
-    i2s_ll_start_out_link(s_i2s_hal.dev);
-    i2s_ll_tx_start(s_i2s_hal.dev);
+    ESP_RETURN_ON_ERROR(backend_init(pclk_hz), TAG, "HUB75 backend init failed");
 
     s_initialized = true;
-    uint32_t actual_pclk = res_hz / 2U / bck_div;
-    uint32_t refresh_hz = actual_pclk / FRAME_TOTAL_WORDS;
-    ESP_LOGI(TAG, "HUB75 DMA started: PCLK=%" PRIu32 " Hz (~%" PRIu32 " Hz refresh)",
-             actual_pclk, refresh_hz);
     return ESP_OK;
 }
 
